@@ -1,0 +1,57 @@
+[package]
+name = "rustysonus"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Low-latency peer-to-peer audio that survives bad WiFi"
+default-run = "rustysonus"
+
+[features]
+default = ["app"]
+app = ["sound", "dep:cpal", "dep:eframe", "dep:igd-next"]
+# Everything but the window and sound devices. The server needs neither.
+sound = ["dep:hound", "dep:opus", "dep:rtrb"]
+
+[[bin]]
+name = "rustysonus"
+path = "src/main.rs"
+required-features = ["app"]
+
+[[bin]]
+name = "bench"
+path = "src/bin/bench.rs"
+required-features = ["sound"]
+
+[[bin]]
+name = "rustysonus-server"
+path = "src/bin/server.rs"
+
+[[test]]
+name = "end_to_end"
+required-features = ["sound"]
+
+[dependencies]
+argon2 = "0.6.0"
+cpal = { version = "0.18.2", optional = true }
+eframe = { version = "0.38.1", optional = true }
+getrandom = "0.4.4"
+hound = { version = "3.5.1", optional = true }
+igd-next = { version = "0.18.0", optional = true }
+opus = { version = "0.4", optional = true }
+rtrb = { version = "0.4.1", optional = true }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+snow = "0.10.3"
+socket2 = "0.6.7"
+
+[profile.release]
+debug = 1
+[profile.dev]
+opt-level = 2
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", features = ["NSAppleEventDescriptor", "NSAppleEventManager", "NSNotification", "NSObject", "NSString"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

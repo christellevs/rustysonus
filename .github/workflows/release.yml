@@ -1,0 +1,56 @@
+# Pushing a tag such as v0.1.0 builds both downloads and puts them on a release.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --lib --locked
+      # Sound quality tests need a computer that is not shared, so only the connection tests run here.
+      - run: cargo test --locked --test end_to_end -- wrong_password finds_the_right
+      - if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          sh scripts/bundle-mac.sh --release
+      - if: runner.os == 'Windows'
+        shell: bash
+        env:
+          # No separate Visual C++ download for whoever runs it.
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          cargo build --release --locked --bin rustysonus
+          mkdir -p target/dist
+          cp target/release/rustysonus.exe target/dist/RustySonus-Windows.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.os }}
+          path: target/dist/*
+          if-no-files-found: error
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: |
+            **Mac:** open the disk image and drag the app to Applications. The first time, macOS says it cannot check the app. Press Done, open System Settings, Privacy & Security, scroll down and press Open Anyway.
+
+            **Windows:** run the file. If a blue window appears, press More info, then Run anyway.
+
+            Plug in wired headphones before you play.
+        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "RustySonus $GITHUB_REF_NAME" --notes "$NOTES"
