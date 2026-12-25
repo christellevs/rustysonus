@@ -41,13 +41,14 @@ pub struct Gate {
 }
 
 impl Gate {
-    pub fn process(&mut self, x: f32, threshold_db: f32) -> f32 {
+    /// `closed` is what is left through while closed, 0 to 1.
+    pub fn process(&mut self, x: f32, threshold_db: f32, closed: f32) -> f32 {
         self.env += (x.abs() - self.env) * if x.abs() > self.env { coef(1.0) } else { coef(50.0) };
         if db(self.env) > threshold_db {
             self.hold = RATE as u32 / 5;
         }
         self.hold = self.hold.saturating_sub(1);
-        let (to, ms) = if self.hold > 0 { (1.0, 2.0) } else { (0.0, 80.0) };
+        let (to, ms) = if self.hold > 0 { (1.0, 2.0) } else { (closed, 80.0) };
         self.gain += (to - self.gain) * coef(ms);
         x * self.gain
     }

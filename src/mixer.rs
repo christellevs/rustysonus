@@ -105,11 +105,10 @@ impl Mixer {
             *o = m * monitor;
         }
         let solo = self.voices.iter().any(|v| v.peer.solo.load(Relaxed));
-        let smooth = self.shared.smoothness.get();
         for v in &mut self.voices {
             v.take_packets();
             let play = if v.ch == 1 { &mut v.mono } else { &mut v.stereo };
-            play.set_smoothness(smooth);
+            play.set_smoothness(v.peer.smoothness.get());
             let tmp = &mut self.tmp[..n * v.ch];
             play.pull(tmp, now);
             let s = play.stats();

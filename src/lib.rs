@@ -1,6 +1,8 @@
 #[cfg(feature = "app")]
 pub mod audio;
 #[cfg(feature = "sound")]
+pub mod autopilot;
+#[cfg(feature = "sound")]
 pub mod codec;
 pub mod crypto;
 #[cfg(feature = "sound")]

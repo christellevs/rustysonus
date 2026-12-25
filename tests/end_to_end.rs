@@ -107,8 +107,8 @@ fn wait_connected(h: &Handle) -> bool {
 #[test]
 fn audio_and_chat_get_through_directly() {
     let room = Room::new();
-    let (ha, mut mic, _ma) = room.enter("Chris", "pw", None, false);
-    let (hb, _mb, mut mix) = room.enter("Bia", "pw", None, false);
+    let (ha, mut mic, _ma) = room.enter("Sam", "pw", None, false);
+    let (hb, _mb, mut mix) = room.enter("Alex", "pw", None, false);
     assert!(wait_connected(&ha) && wait_connected(&hb));
     let heard = steady_talk(&mut mic, &mut mix, 4.0);
     let score = clean(&heard[48000..]);
@@ -116,7 +116,7 @@ fn audio_and_chat_get_through_directly() {
     println!("direct: clean {score:.3}, buffer {:.1} ms, rtt {:.2} ms", p.buffer.get(), p.rtt.get());
     assert!(score > 0.98, "{score}");
     assert!(!p.relayed.load(Relaxed));
-    assert_eq!(*p.name.lock().unwrap(), "Chris");
+    assert_eq!(*p.name.lock().unwrap(), "Sam");
     ha.chat("héllo");
     thread::sleep(Duration::from_millis(700));
     let chat = hb.shared.chat.lock().unwrap();
@@ -127,8 +127,8 @@ fn audio_and_chat_get_through_directly() {
 #[test]
 fn relay_works_when_direct_is_impossible() {
     let room = Room::new();
-    let (ha, mut mic, _ma) = room.enter("Chris", "", None, true);
-    let (hb, _mb, mut mix) = room.enter("Bia", "", None, true);
+    let (ha, mut mic, _ma) = room.enter("Sam", "", None, true);
+    let (hb, _mb, mut mix) = room.enter("Alex", "", None, true);
     assert!(wait_connected(&ha) && wait_connected(&hb));
     let score = clean(&steady_talk(&mut mic, &mut mix, 3.0)[48000..]);
     println!("relayed: clean {score:.3}");
@@ -140,8 +140,8 @@ fn relay_works_when_direct_is_impossible() {
 fn survives_bad_wifi() {
     let room = Room::new();
     let wifi = Impair { loss: 0.10, burst: 3, freeze_every_ms: 900.0, freeze_ms: 40.0 };
-    let (ha, mut mic, _ma) = room.enter("Chris", "pw", Some(wifi), false);
-    let (hb, _mb, mut mix) = room.enter("Bia", "pw", None, false);
+    let (ha, mut mic, _ma) = room.enter("Sam", "pw", Some(wifi), false);
+    let (hb, _mb, mut mix) = room.enter("Alex", "pw", None, false);
     assert!(wait_connected(&ha) && wait_connected(&hb));
     let heard = steady_talk(&mut mic, &mut mix, 12.0);
     let score = clean(&heard[48000 * 4..]);
@@ -160,8 +160,8 @@ fn survives_bad_wifi() {
 #[test]
 fn wrong_password_never_connects_and_leaving_is_noticed() {
     let room = Room::new();
-    let (ha, _a, _ma) = room.enter("Chris", "right", None, false);
-    let (hb, _b, _mb) = room.enter("Bia", "right", None, false);
+    let (ha, _a, _ma) = room.enter("Sam", "right", None, false);
+    let (hb, _b, _mb) = room.enter("Alex", "right", None, false);
     let (hc, _c, _mc) = room.enter("Eve", "wrong", None, false);
     assert!(wait_connected(&ha) && wait_connected(&hb));
     thread::sleep(Duration::from_millis(1000));
@@ -175,12 +175,12 @@ fn wrong_password_never_connects_and_leaving_is_noticed() {
 fn recordings_line_up() {
     use rustysonus::record::Recorder;
     let room = Room::new();
-    let (ha, mut mic, _ma) = room.enter("Chris", "", None, false);
-    let (hb, _mb, mut mix) = room.enter("Bia", "", None, false);
+    let (ha, mut mic, _ma) = room.enter("Sam", "", None, false);
+    let (hb, _mb, mut mix) = room.enter("Alex", "", None, false);
     let dir = std::env::temp_dir().join(format!("rustysonus-test-{}", std::process::id()));
     let (mut rec, tx) = Recorder::start(dir.clone(), hb.shared.clone()).unwrap();
     mix.add_record(Some(tx));
-    // Recording starts before Chris is connected, so her file must begin with silence.
+    // Recording starts before Sam is connected, so that file must begin with silence.
     talk(&mut mic, &mut mix, 0.05);
     assert!(wait_connected(&ha) && wait_connected(&hb));
     thread::sleep(Duration::from_millis(300));
@@ -189,7 +189,7 @@ fn recordings_line_up() {
     rec.finish();
     assert!(!rec.failed());
     let len = |n: &str| hound::WavReader::open(dir.join(n)).unwrap().duration();
-    assert_eq!(len("Everyone mixed.wav"), len("Chris.wav"));
+    assert_eq!(len("Everyone mixed.wav"), len("Sam.wav"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -197,8 +197,8 @@ fn recordings_line_up() {
 fn finds_the_right_server_among_several() {
     // A silent address, a stranger's server that answers but has nobody, and the real one.
     let (stranger, real) = (Room::new(), Room::new());
-    let (ha, _ma, _xa) = real.enter("Chris", "", None, false);
-    let cfg = Config { name: "Bia".into(), room: "test".into(), server: format!("127.0.0.1:9,{},{}", stranger.addr, real.addr), ..Default::default() };
+    let (ha, _ma, _xa) = real.enter("Sam", "", None, false);
+    let cfg = Config { name: "Alex".into(), room: "test".into(), server: format!("127.0.0.1:9,{},{}", stranger.addr, real.addr), ..Default::default() };
     let (hb, _mb, _xb) = start(cfg).unwrap();
     let t = Instant::now();
     while !(wait_connected(&ha) && wait_connected(&hb)) {

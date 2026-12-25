@@ -4,21 +4,21 @@ Play music or talk with people over the internet with little delay, even on bad 
 
 ## Download
 
-Get the Mac or Windows version from [the latest release](https://github.com/christellevs/rustysonus/releases/latest).
+Get the Mac, Windows or Ubuntu version from [the latest release](https://github.com/christellevs/rustysonus/releases/latest).
 
-Neither is signed with a paid certificate yet, so your computer asks once whether you trust it:
-
-- **Mac:** open the disk image, drag the app to Applications and open it. Press Done on the warning, then go to System Settings, Privacy & Security, scroll down and press Open Anyway.
+- **Mac:** open the disk image, drag the app to Applications and open it.
 - **Windows:** run the file. On the blue window, press More info, then Run anyway.
+- **Ubuntu 22.04 or newer:** double-click the file and press Install, or run `sudo apt install ~/Downloads/RustySonus-Ubuntu.deb`.
 
-Pushing a tag such as `v0.1.0` builds both and publishes a release.
+Pushing a tag such as `v0.1.0` builds all three and publishes a release. The Mac build is signed when the repository has the secrets named in `.github/workflows/release.yml`.
 
 ## Build it yourself
 
     scripts/bundle-mac.sh && open "target/RustySonus.app"     # Mac app
+    scripts/bundle-linux.sh                                      # Ubuntu package
     cargo run --release                                          # any desktop
 
-One person presses **Start a room** and sends the invite. Friends open the app, paste the invite and press **Join**. On a Mac, clicking the invite link also works.
+One person presses **Start a room** and sends the invite. Friends open the app, paste the invite and press **Join**. On a Mac or Ubuntu, clicking the invite link also works.
 
 Friends can be on any network. A small meeting server introduces everyone, then sound goes directly between people. When two networks do not allow that, the server passes the encrypted sound on.
 
@@ -32,7 +32,7 @@ To hear it cope with bad WiFi alone, start a room, copy its invite, then run:
 
     rustysonus partner "INVITE" --bad-wifi
 
-Use wired headphones. There is no echo cancellation.
+Use wired headphones. Without them, the app closes your microphone while only your speakers are heard, which also cuts very quiet playing.
 
 ## What it does about bad WiFi
 
@@ -42,6 +42,19 @@ Use wired headphones. There is no echo cancellation.
 - **Recovers quickly.** Old trouble is forgotten after ten seconds, and delay shrinks by removing matching slivers of sound.
 - **Sends fewer packets on poor links**, because WiFi pays per packet more than per byte.
 - **Says whose connection is at fault**, by watching the hop to your own router.
+
+## Automatic
+
+While **Automatic** is on, which it is unless you turn it off, the app keeps adjusting to whoever is in the room:
+
+- **Delay, for each person.** Near friends get the shortest delay. With far ones, where playing in time is lost anyway, clean sound comes first. Dropouts earn more caution, given back once they stop.
+- **Your microphone level**, slowly, so that playing softly stays soft.
+- **Each friend's volume**, so nobody is much louder than the rest.
+- **Room noise and speaker echo.** Steady noise is turned down. Without headphones, what your speakers play is kept out of your microphone.
+- **Quality**, by how many people are listening and how well it reaches them.
+- **Sound card buffer**, when your computer is too busy to keep up.
+
+Moving a control yourself keeps that one as you set it. Press **Automatic** to hand it back.
 
 ## Measured against SonoBus
 

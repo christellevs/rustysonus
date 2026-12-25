@@ -2,6 +2,7 @@
 # Builds "target/RustySonus.app" for this computer.
 # With --release: a disk image for Intel and Apple Macs in target/dist.
 # SIGN_ID may name a "Developer ID Application" certificate. Without one, macOS warns people who download it.
+# NOTARY_KEY (path to the .p8), NOTARY_KEY_ID and NOTARY_ISSUER also have Apple approve the disk image.
 set -e
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH" MACOSX_DEPLOYMENT_TARGET=11.0
@@ -42,7 +43,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict></array>
 </dict></plist>
 PLIST
-codesign --force --sign "${SIGN_ID:--}" "$APP"
+# Apple only approves apps with the hardened runtime, which blocks the microphone without the entitlement.
+codesign --force --options runtime --entitlements assets/mac.entitlements ${SIGN_ID:+--timestamp} --sign "${SIGN_ID:--}" "$APP"
 echo "$APP"
 if [ "$1" = --release ]; then
   STAGE=$(mktemp -d)
@@ -51,5 +53,14 @@ if [ "$1" = --release ]; then
   mkdir -p target/dist
   hdiutil create -quiet -ov -format UDZO -volname "RustySonus" -srcfolder "$STAGE" target/dist/RustySonus-Mac.dmg
   rm -rf "$STAGE"
+  if [ -n "$SIGN_ID" ]; then
+    codesign --force --timestamp --sign "$SIGN_ID" target/dist/RustySonus-Mac.dmg
+  fi
+  if [ -n "$NOTARY_KEY" ]; then
+    xcrun notarytool submit target/dist/RustySonus-Mac.dmg --key "$NOTARY_KEY" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" --wait --timeout 30m
+    # Fails when Apple refused the image, which stops the release.
+    xcrun stapler staple target/dist/RustySonus-Mac.dmg
+    spctl --assess --type open --context context:primary-signature --verbose target/dist/RustySonus-Mac.dmg
+  fi
   echo target/dist/RustySonus-Mac.dmg
 fi

@@ -102,7 +102,7 @@ mod tests {
 
     #[test]
     fn survives_being_pasted_in_a_message() {
-        for name in ["", "A", "Chris's room", "Zoé 🎸 Jam"] {
+        for name in ["", "A", "Sam's room", "Zoé 🎸 Jam"] {
             let i = Invite {
                 name: name.into(),
                 secret: Invite::new_secret(),

@@ -1,4 +1,4 @@
-# Pushing a tag such as v0.1.0 builds both downloads and puts them on a release.
+# Pushing a tag such as v0.1.0 builds the downloads and puts them on a release.
 name: release
 on:
   push:
@@ -10,17 +10,39 @@ jobs:
   build:
     strategy:
       matrix:
-        os: [macos-latest, windows-latest]
+        # The oldest supported Ubuntu, so the package also installs on newer ones.
+        os: [macos-latest, windows-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq libasound2-dev pkg-config cmake
       - run: cargo test --lib --locked
       # Sound quality tests need a computer that is not shared, so only the connection tests run here.
       - run: cargo test --locked --test end_to_end -- wrong_password finds_the_right
       - if: runner.os == 'macOS'
+        env:
+          MAC_CERT: ${{ secrets.MAC_CERT }}
+          MAC_CERT_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          NOTARY_KEY_TEXT: ${{ secrets.NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
         run: |
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          if [ -n "$MAC_CERT" ]; then
+            KEYCHAIN="$RUNNER_TEMP/sign.keychain-db"
+            PASS=$(uuidgen)
+            printf %s "$MAC_CERT" | base64 -D > "$RUNNER_TEMP/cert.p12"
+            printf %s "$NOTARY_KEY_TEXT" > "$RUNNER_TEMP/notary.p8"
+            security create-keychain -p "$PASS" "$KEYCHAIN"
+            security set-keychain-settings -lut 7200 "$KEYCHAIN"
+            security unlock-keychain -p "$PASS" "$KEYCHAIN"
+            security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$MAC_CERT_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$PASS" "$KEYCHAIN" > /dev/null
+            security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+            export SIGN_ID="Developer ID Application" NOTARY_KEY="$RUNNER_TEMP/notary.p8"
+          fi
           sh scripts/bundle-mac.sh --release
       - if: runner.os == 'Windows'
         shell: bash
@@ -31,6 +53,11 @@ jobs:
           cargo build --release --locked --bin rustysonus
           mkdir -p target/dist
           cp target/release/rustysonus.exe target/dist/RustySonus-Windows.exe
+      - if: runner.os == 'Linux'
+        run: |
+          sh scripts/bundle-linux.sh
+          sudo apt-get install -yq ./target/dist/RustySonus-Ubuntu.deb
+          rustysonus help
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.os }}
@@ -47,10 +74,14 @@ jobs:
           merge-multiple: true
       - env:
           GH_TOKEN: ${{ github.token }}
+          MAC_STEPS: ${{ secrets.MAC_CERT != '' && 'open the disk image, drag the app to Applications and open it.' || 'open the disk image and drag the app to Applications. The first time, macOS says it cannot check the app. Press Done, open System Settings, Privacy & Security, scroll down and press Open Anyway.' }}
           NOTES: |
-            **Mac:** open the disk image and drag the app to Applications. The first time, macOS says it cannot check the app. Press Done, open System Settings, Privacy & Security, scroll down and press Open Anyway.
-
             **Windows:** run the file. If a blue window appears, press More info, then Run anyway.
 
+            **Ubuntu 22.04 or newer:** double-click the file and press Install. Or, in a terminal: `sudo apt install ~/Downloads/RustySonus-Ubuntu.deb`
+
             Plug in wired headphones before you play.
-        run: gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "RustySonus $GITHUB_REF_NAME" --notes "$NOTES"
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "RustySonus $GITHUB_REF_NAME" --notes "**Mac:** $MAC_STEPS
+
+          $NOTES"

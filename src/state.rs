@@ -41,6 +41,10 @@ pub struct Peer {
     pub rtt: AtomicF32,
 
     pub volume: AtomicF32,
+    /// Someone moved the volume themselves.
+    pub volume_by_hand: AtomicBool,
+    /// Less delay (0) or fewer dropouts (1), for this person.
+    pub smoothness: AtomicF32,
     pub pan: AtomicF32,
     pub muted: AtomicBool,
     pub solo: AtomicBool,
@@ -71,6 +75,8 @@ impl Peer {
             relayed: false.into(),
             rtt: AtomicF32::default(),
             volume: AtomicF32::new(1.0),
+            volume_by_hand: false.into(),
+            smoothness: AtomicF32::new(0.7),
             pan: AtomicF32::default(),
             muted: false.into(),
             solo: false.into(),
@@ -101,7 +107,6 @@ pub struct Shared {
     pub peers: RwLock<Vec<Arc<Peer>>>,
     pub chat: Mutex<Vec<ChatLine>>,
     pub server_ok: AtomicBool,
-    pub smoothness: AtomicF32,
     pub stereo: AtomicBool,
     pub kbps: AtomicU32,
     /// Bitrate in use now; lower than `kbps` while someone's link is struggling.
@@ -120,7 +125,6 @@ impl Shared {
             peers: RwLock::default(),
             chat: Mutex::default(),
             server_ok: false.into(),
-            smoothness: AtomicF32::new(0.7),
             stereo: false.into(),
             kbps: 96.into(),
             kbps_now: 96.into(),

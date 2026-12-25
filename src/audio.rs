@@ -22,11 +22,17 @@ pub struct Controls {
     pub low_cut: AtomicBool,
     pub gate: AtomicBool,
     pub gate_db: AtomicF32,
+    /// What a closed gate leaves through, 0 to 1.
+    pub gate_left: AtomicF32,
     pub compress: AtomicF32,
     pub metronome: AtomicBool,
     pub bpm: AtomicF32,
     pub beats: AtomicU32,
     pub level: AtomicF32,
+    /// Level before the gate and gain.
+    pub raw_level: AtomicF32,
+    /// Times the sound card ran dry.
+    pub glitches: AtomicU32,
     /// First input channel to use, from 0.
     pub channel: AtomicU32,
     pub broken: AtomicBool,
@@ -41,13 +47,27 @@ impl Default for Controls {
             low_cut: true.into(),
             gate: false.into(),
             gate_db: AtomicF32::new(-50.0),
+            gate_left: AtomicF32::default(),
             compress: AtomicF32::default(),
             metronome: false.into(),
             bpm: AtomicF32::new(100.0),
             beats: 4.into(),
             level: AtomicF32::default(),
+            raw_level: AtomicF32::default(),
+            glitches: 0.into(),
             channel: 0.into(),
             broken: false.into(),
+        }
+    }
+}
+
+impl Controls {
+    /// Only some reports mean that the device has to be opened again.
+    fn trouble(&self, kind: cpal::ErrorKind) {
+        match kind {
+            cpal::ErrorKind::RealtimeDenied => {}
+            cpal::ErrorKind::Xrun => _ = self.glitches.fetch_add(1, Relaxed),
+            _ => self.broken.store(true, Relaxed),
         }
     }
 }
@@ -56,6 +76,7 @@ impl Default for Controls {
 pub struct DeviceInfo {
     pub name: String,
     pub bluetooth: bool,
+    pub speakers: bool,
     pub channels: u16,
 }
 
@@ -79,7 +100,8 @@ fn info(d: &cpal::Device, channels: u16) -> DeviceInfo {
     let desc = d.description().ok();
     let name = desc.as_ref().map(|d| d.name().to_string()).unwrap_or_else(|| "Unknown device".into());
     let bluetooth = desc.is_some_and(|d| d.interface_type() == InterfaceType::Bluetooth) || name.contains("AirPods");
-    DeviceInfo { name, bluetooth, channels }
+    let speakers = name.contains("Speaker");
+    DeviceInfo { name, bluetooth, speakers, channels }
 }
 
 pub fn device_names() -> (Vec<String>, Vec<String>) {
@@ -124,6 +146,8 @@ struct InputChain {
     limit: Limiter,
     click: Metronome,
     on: f32,
+    /// Loudest sample since last asked, before the gate and gain.
+    raw: f32,
 }
 
 impl InputChain {
@@ -134,8 +158,9 @@ impl InputChain {
             if c.low_cut.load(Relaxed) {
                 *x = self.cut[i].process(*x, 70.0);
             }
+            self.raw = self.raw.max(x.abs());
             if c.gate.load(Relaxed) {
-                *x = self.gate[i].process(*x, c.gate_db.get());
+                *x = self.gate[i].process(*x, c.gate_db.get(), c.gate_left.get());
             }
             if amount > 0.01 {
                 *x = self.comp[i].process(*x, amount);
@@ -179,7 +204,8 @@ pub fn open(in_name: &str, out_name: &str, frames: u32, c: Arc<Controls>, shared
         let inf = info(&dev, cfg.channels);
         let ch = cfg.channels as usize;
         let c2 = c.clone();
-        let mut chain = InputChain { cut: Default::default(), gate: Default::default(), comp: Default::default(), limit: Limiter::default(), click: Metronome::default(), on: 0.0 };
+        let mut chain =
+            InputChain { cut: Default::default(), gate: Default::default(), comp: Default::default(), limit: Limiter::default(), click: Metronome::default(), on: 0.0, raw: 0.0 };
         let rate = cfg.sample_rate;
         let mut convert = (rate != RATE as u32).then(|| Resampler::new(rate, RATE as u32));
         let mut buf: Vec<f32> = Vec::with_capacity(MAX_BLOCK * 16);
@@ -212,11 +238,10 @@ pub fn open(in_name: &str, out_name: &str, frames: u32, c: Arc<Controls>, shared
                         buf.iter().for_each(|v| _ = own_tx.push(*v));
                     }
                     c.level.meter(peak);
+                    c.raw_level.meter(std::mem::take(&mut chain.raw));
                 },
                 move |e| {
-                    if !matches!(e.kind(), cpal::ErrorKind::RealtimeDenied) {
-                        c2.broken.store(true, Relaxed);
-                    }
+                    c2.trouble(e.kind());
                 },
                 None,
             )
@@ -231,6 +256,7 @@ pub fn open(in_name: &str, out_name: &str, frames: u32, c: Arc<Controls>, shared
     let mut stereo = vec![0f32; 8192 * 2];
     let mut converted = vec![0f32; 8192 * 2];
     let mut own = vec![0f32; 8192 * 2];
+    let mut due = f64::MAX;
     let stream = out_dev
         .build_output_stream(
             out_cfg,
@@ -238,6 +264,12 @@ pub fn open(in_name: &str, out_name: &str, frames: u32, c: Arc<Controls>, shared
                 let now = now_ms();
                 let t = i.timestamp();
                 let wanted = data.len() / ch;
+                // Not every system reports running dry, but being called a whole block late means it did.
+                let block = wanted as f64 * 1000.0 / rate as f64;
+                if now > due + block + 2.0 {
+                    c.glitches.fetch_add(1, Relaxed);
+                }
+                due = now + block;
                 let n = convert.as_ref().map_or(wanted, |r| r.needs(wanted));
                 let late = t.playback.saturating_duration_since(t.callback).as_secs_f32() * 1000.0;
                 shared.output_ms.set(late);
@@ -268,9 +300,7 @@ pub fn open(in_name: &str, out_name: &str, frames: u32, c: Arc<Controls>, shared
                 }
             },
             move |e| {
-                if !matches!(e.kind(), cpal::ErrorKind::RealtimeDenied) {
-                    c2.broken.store(true, Relaxed);
-                }
+                c2.trouble(e.kind());
             },
             None,
         )

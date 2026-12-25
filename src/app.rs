@@ -3,13 +3,13 @@
 use crate::links;
 use crate::ui::*;
 use eframe::egui::*;
-use rustysonus::{audio::*, invite::Invite, local_link::LocalLink, mixer::Mixer, record::Recorder, router::*, server, session::*, state::*};
+use rustysonus::{audio::*, autopilot::*, invite::Invite, local_link::LocalLink, mixer::Mixer, record::Recorder, router::*, server, session::*, state::*};
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -45,6 +45,7 @@ struct Settings {
     meet: String,
     /// Keep my rooms on this computer, for playing on one network without internet.
     stay_local: bool,
+    by_hand: ByHand,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -78,6 +79,7 @@ impl Default for Settings {
             recent: vec![],
             meet: String::new(),
             stay_local: false,
+            by_hand: ByHand::default(),
         }
     }
 }
@@ -153,8 +155,93 @@ fn debug_router() -> Option<Where> {
     (cfg!(debug_assertions) && std::env::var_os("SBR_NO_ROUTER").is_some()).then(|| Where { pmp: None, upnp: nowhere, trust: vec![] })
 }
 
+/// Runs the autopilot apart from the window, which may be hidden and then draws nothing.
+struct Pilot {
+    by_hand: Arc<Mutex<ByHand>>,
+    plan: Arc<Mutex<Plan>>,
+    speakers: Arc<AtomicBool>,
+    frames: Arc<AtomicU32>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Pilot {
+    fn start(shared: Arc<Shared>, c: Arc<Controls>, set: &Settings) -> Self {
+        let me = Self { by_hand: Arc::new(Mutex::new(set.by_hand)), plan: Arc::default(), speakers: Arc::default(), frames: Arc::new(set.frames.into()), stop: Arc::default() };
+        let mut auto = Autopilot::new(set.gain, set.frames);
+        let (by_hand, plan, speakers, frames, stop) = (me.by_hand.clone(), me.plan.clone(), me.speakers.clone(), me.frames.clone(), me.stop.clone());
+        std::thread::spawn(move || {
+            let mut last = Instant::now();
+            while !stop.load(Relaxed) {
+                std::thread::sleep(Duration::from_millis(20));
+                let dt = last.elapsed().as_secs_f32().min(0.2);
+                last = Instant::now();
+                let hand = *by_hand.lock().unwrap();
+                if hand.level {
+                    auto.set_gain(c.gain.get());
+                }
+                let peers = shared.peers.read().unwrap().clone();
+                let friends: Vec<Friend> = peers
+                    .iter()
+                    .filter(|p| p.connected.load(Relaxed))
+                    .map(|p| Friend {
+                        id: p.id,
+                        level: p.level.get(),
+                        volume: if p.muted.load(Relaxed) { 0.0 } else { p.volume.get() },
+                        delay_ms: shared.delay_from(p),
+                        concealed: p.concealed.get(),
+                        their_loss: p.their_loss.get(),
+                    })
+                    .collect();
+                let now = auto.step(
+                    &Seen {
+                        mic: c.raw_level.get(),
+                        muted: c.muted.load(Relaxed),
+                        speakers: speakers.load(Relaxed),
+                        glitches: c.glitches.load(Relaxed),
+                        frames: frames.load(Relaxed),
+                        friends: &friends,
+                    },
+                    dt,
+                );
+                if !hand.level {
+                    c.gain.set(now.gain);
+                }
+                if !hand.noise {
+                    let (at, left) = now.gate.unwrap_or((c.gate_db.get(), 0.0));
+                    c.gate_db.set(at);
+                    c.gate_left.set(left);
+                    c.gate.store(now.gate.is_some(), Relaxed);
+                }
+                if !hand.quality {
+                    shared.kbps.store(now.kbps, Relaxed);
+                }
+                for p in &peers {
+                    let Some(t) = now.friends.get(&p.id) else { continue };
+                    if !hand.delay {
+                        p.smoothness.set(t.smoothness);
+                    }
+                    if !p.volume_by_hand.load(Relaxed) && !p.muted.load(Relaxed) {
+                        p.volume.set(t.volume);
+                    }
+                }
+                *plan.lock().unwrap() = now.clone();
+            }
+        });
+        me
+    }
+}
+
+impl Drop for Pilot {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed);
+    }
+}
+
 /// Everything that exists only while in a room. Audio is dropped first, so callbacks stop before the rest.
 struct Live {
+    pilot: Pilot,
+    glitches_before: u32,
+    since: Instant,
     audio: Result<Audio, String>,
     recorder: Option<Recorder>,
     recorded: Option<PathBuf>,
@@ -288,19 +375,30 @@ impl App {
 
     fn push_controls(&self) {
         let (c, s) = (&self.controls, &self.set);
-        c.gain.set(s.gain);
+        let hand = s.by_hand;
+        if hand.level || self.live.is_none() {
+            c.gain.set(s.gain);
+        }
         c.low_cut.store(s.low_cut, Relaxed);
-        c.gate.store(s.gate, Relaxed);
-        c.gate_db.set(s.gate_db);
+        if hand.noise {
+            c.gate.store(s.gate, Relaxed);
+            c.gate_db.set(s.gate_db);
+            c.gate_left.set(0.0);
+        }
         c.compress.set(s.compress);
         c.bpm.set(s.bpm);
         c.beats.store(s.beats, Relaxed);
         c.channel.store(s.channel, Relaxed);
         if let Some(l) = &self.live {
             let h = &l.handle.shared;
-            h.smoothness.set(s.smoothness);
+            *l.pilot.by_hand.lock().unwrap() = hand;
+            if hand.delay {
+                h.peers.read().unwrap().iter().for_each(|p| p.smoothness.set(s.smoothness));
+            }
             h.stereo.store(s.stereo, Relaxed);
-            h.kbps.store(s.kbps, Relaxed);
+            if hand.quality {
+                h.kbps.store(s.kbps, Relaxed);
+            }
         }
     }
 
@@ -359,6 +457,9 @@ impl App {
             Ok((handle, mic, mixer)) => {
                 self.controls.muted.store(false, Relaxed);
                 self.live = Some(Live {
+                    pilot: Pilot::start(handle.shared.clone(), self.controls.clone(), &self.set),
+                    glitches_before: self.controls.glitches.load(Relaxed),
+                    since: Instant::now(),
                     audio: Err("Starting sound…".into()),
                     recorder: None,
                     recorded: None,
@@ -391,11 +492,40 @@ impl App {
         // Close the old streams first: some devices cannot be opened twice.
         l.audio = Err("Starting sound…".into());
         l.audio = open(&self.set.input, &self.set.output, self.set.frames, self.controls.clone(), l.handle.shared.clone(), l.mic.clone(), l.mixer.clone());
+        l.pilot.speakers.store(l.audio.as_ref().is_ok_and(|a| a.output.speakers), Relaxed);
+        l.pilot.frames.store(self.set.frames, Relaxed);
         l.retry = Instant::now() + Duration::from_secs(2);
+    }
+
+    /// Follows what the autopilot asks of parts that only this side can change.
+    fn follow_pilot(&mut self) {
+        let Some(l) = &self.live else { return };
+        let plan = l.pilot.plan.lock().unwrap().clone();
+        let hand = self.set.by_hand;
+        if !hand.level {
+            self.set.gain = self.controls.gain.get();
+        }
+        // Friends who arrive later get the same choice.
+        if hand.delay {
+            l.handle.shared.peers.read().unwrap().iter().for_each(|p| p.smoothness.set(self.set.smoothness));
+        }
+        if !hand.buffer && plan.frames > self.set.frames && l.pilot.frames.load(Relaxed) == self.set.frames {
+            self.set.frames = plan.frames;
+            self.open_audio();
+        }
     }
 
     fn leave(&mut self) {
         self.stop_recording();
+        if let Some(l) = &self.live
+            && !self.set.by_hand.buffer
+            && self.set.frames > 128
+            && l.since.elapsed() > Duration::from_secs(120)
+            && self.controls.glitches.load(Relaxed) == l.glitches_before
+        {
+            // Changing it interrupts the sound, so a shorter buffer waits for the next room.
+            self.set.frames /= 2;
+        }
         self.live = None;
         self.set.save();
     }
@@ -523,6 +653,7 @@ impl App {
         let mut record = false;
         let mut open_settings = false;
         let mut switch = false;
+        let mut push = false;
         let live = self.live.as_mut().unwrap();
         live.listen_for_me(self.controls.muted.load(Relaxed), self.controls.level.get());
         let shared = live.handle.shared.clone();
@@ -555,13 +686,27 @@ impl App {
 
         Panel::bottom("bottom").frame(Frame::new().fill(TINT).inner_margin(Margin::symmetric(24, 14))).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
+                let auto = self.set.by_hand == ByHand::default() && peers.iter().all(|p| !p.volume_by_hand.load(Relaxed));
+                if toggle(ui, auto, "Automatic", false)
+                    .on_hover_text("Keeps adjusting sound and delay to everyone in the room. Moving a control yourself turns it off for that control.")
+                    .clicked()
+                {
+                    self.set.by_hand = if auto { ByHand::ALL } else { ByHand::default() };
+                    peers.iter().for_each(|p| p.volume_by_hand.store(auto, Relaxed));
+                    push = true;
+                }
+                ui.add_space(8.0);
                 ui.label("Less delay");
+                if !self.set.by_hand.delay && !peers.is_empty() {
+                    self.set.smoothness = peers.iter().map(|p| p.smoothness.get()).sum::<f32>() / peers.len() as f32;
+                }
                 let s = ui
                     .add(Slider::new(&mut self.set.smoothness, 0.0..=1.0).show_value(false))
                     .on_hover_text("How much delay to accept to avoid dropouts when a connection is unsteady");
                 ui.label("Fewer dropouts");
                 if s.changed() {
-                    shared.smoothness.set(self.set.smoothness);
+                    self.set.by_hand.delay = true;
+                    push = true;
                 }
                 ui.add_space(16.0);
                 let met = self.controls.metronome.load(Relaxed);
@@ -615,7 +760,23 @@ impl App {
                 }
                 let notes = notices(live, &shared);
                 if !notes.is_empty() {
-                    card(ui, PEACH, |ui| notes.into_iter().for_each(|n| _ = ui.add(Label::new(n).wrap())));
+                    card(ui, PEACH, |ui| {
+                        for n in notes {
+                            let mic = n == MIC_QUIET;
+                            ui.add(Label::new(n).wrap());
+                            if mic
+                                && let Some((opener, page)) = MIC_PERMISSION
+                                && ui.button("Allow the microphone").on_hover_text("Opens your computer\u{2019}s microphone settings").clicked()
+                            {
+                                let _ = std::process::Command::new(opener).arg(page).spawn();
+                            }
+                        }
+                    });
+                }
+                let done = adjusted(&live.pilot, &peers, self.set.by_hand, self.set.gain, self.set.frames);
+                if !done.is_empty() && !peers.is_empty() {
+                    ui.label(soft(format!("Adjusted for you: {}.", done.join(", "))));
+                    ui.add_space(4.0);
                 }
                 if let Some(p) = &live.recorded {
                     let p = p.clone();
@@ -648,7 +809,8 @@ impl App {
                                 self.controls.monitor.set(if mon { 0.0 } else { 1.0 });
                             }
                             if ui.add(Slider::new(&mut self.set.gain, 0.0..=4.0).show_value(false)).on_hover_text("Microphone level").changed() {
-                                self.controls.gain.set(self.set.gain);
+                                self.set.by_hand.level = true;
+                                push = true;
                             }
                             ui.label(soft("Level"));
                         });
@@ -662,6 +824,9 @@ impl App {
             });
         });
 
+        if push {
+            self.push_controls();
+        }
         if switch {
             self.leave();
             if let Some(i) = self.offered.take() {
@@ -703,6 +868,15 @@ impl App {
             ui.set_width(430.0);
             ui.label(RichText::new("Sound").size(22.0).strong());
             let s = &mut self.set;
+            if let Some(l) = &self.live {
+                let c = &self.controls;
+                if !s.by_hand.noise {
+                    (s.gate, s.gate_db) = (c.gate.load(Relaxed), c.gate_db.get());
+                }
+                if !s.by_hand.quality {
+                    s.kbps = l.handle.shared.kbps.load(Relaxed);
+                }
+            }
             let mut choose = |ui: &mut Ui, label: &str, value: &mut String, all: &[String]| {
                 ui.label(label);
                 let shown = if value.is_empty() { "Automatic".to_string() } else { value.clone() };
@@ -721,7 +895,10 @@ impl App {
                 ui.label("Sound card buffer");
                 ComboBox::from_id_salt("frames").selected_text(format!("{} samples, {:.1} ms", s.frames, s.frames as f32 / 48.0)).show_ui(ui, |ui| {
                     for f in [32, 64, 128, 256, 512] {
-                        reopen |= ui.selectable_value(&mut s.frames, f, format!("{f} samples")).changed();
+                        if ui.selectable_value(&mut s.frames, f, format!("{f} samples")).changed() {
+                            s.by_hand.buffer = true;
+                            reopen = true;
+                        }
                     }
                 });
                 ui.end_row();
@@ -737,7 +914,7 @@ impl App {
                 ui.label("Quality");
                 ComboBox::from_id_salt("kbps").selected_text(format!("{} kbps", s.kbps)).show_ui(ui, |ui| {
                     for k in [64, 96, 128, 192, 256] {
-                        ui.selectable_value(&mut s.kbps, k, format!("{k} kbps"));
+                        s.by_hand.quality |= ui.selectable_value(&mut s.kbps, k, format!("{k} kbps")).changed();
                     }
                 });
                 ui.end_row();
@@ -746,8 +923,8 @@ impl App {
                 ui.end_row();
                 ui.label("Noise gate");
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut s.gate, "");
-                    ui.add_enabled(s.gate, Slider::new(&mut s.gate_db, -70.0..=-20.0).suffix(" dB").max_decimals(0));
+                    s.by_hand.noise |= ui.checkbox(&mut s.gate, "").changed();
+                    s.by_hand.noise |= ui.add_enabled(s.gate, Slider::new(&mut s.gate_db, -70.0..=-20.0).suffix(" dB").max_decimals(0)).changed();
                 });
                 ui.end_row();
                 ui.label("Compressor");
@@ -766,6 +943,47 @@ impl App {
             self.set.save();
         }
     }
+}
+
+/// Where the computer keeps its microphone permission.
+const MIC_PERMISSION: Option<(&str, &str)> = if cfg!(target_os = "macos") {
+    Some(("open", "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"))
+} else if cfg!(windows) {
+    Some(("explorer", "ms-settings:privacy-microphone"))
+} else {
+    None
+};
+
+/// A refused microphone delivers silence, not an error.
+const MIC_QUIET: &str =
+    "No sound from your microphone yet. Say something. If the bar below stays empty, pick another one under Sound, or check that RustySonus may use the microphone.";
+
+/// What the autopilot is doing now, in a few words each.
+fn adjusted(pilot: &Pilot, peers: &[Arc<Peer>], hand: ByHand, gain: f32, frames: u32) -> Vec<String> {
+    let plan = pilot.plan.lock().unwrap();
+    let mut v = vec![];
+    if !hand.delay {
+        let names = |want: fn(f32) -> bool| {
+            let n: Vec<String> = peers.iter().filter(|p| plan.friends.get(&p.id).is_some_and(|t| want(t.smoothness))).map(|p| p.name.lock().unwrap().clone()).collect();
+            (!n.is_empty()).then(|| n.join(" and "))
+        };
+        v.extend(names(|s| s < 0.68).map(|n| format!("shortest delay with {n}")));
+        v.extend(names(|s| s > 0.85).map(|n| format!("clean sound first with {n}")));
+    }
+    if !hand.level && !(0.7..=1.4).contains(&gain) {
+        v.push(if gain > 1.0 { "your microphone turned up" } else { "your microphone turned down" }.into());
+    }
+    if !hand.noise {
+        if plan.echo {
+            v.push("speaker echo held back".into());
+        } else if plan.noise {
+            v.push("room noise turned down".into());
+        }
+    }
+    if !hand.buffer && frames > 128 {
+        v.push("more time for your busy computer".into());
+    }
+    v
 }
 
 fn notices(l: &Live, shared: &Shared) -> Vec<String> {
@@ -791,7 +1009,7 @@ fn notices(l: &Live, shared: &Shared) -> Vec<String> {
         }
     }
     if !l.heard_me && l.quiet_since.is_some_and(|t| t.elapsed() > Duration::from_secs(8)) {
-        v.push("No sound from your microphone yet. Say something. If the bar below stays empty, pick another one under Sound, or allow the microphone in your computer\u{2019}s privacy settings.".into());
+        v.push(MIC_QUIET.into());
     }
     if let Ok(a) = &l.audio
         && a.output.name.contains("Speaker")
@@ -867,7 +1085,7 @@ fn health(p: &Peer) -> (String, bool) {
     if gone > 2.0 && loss > 8.0 {
         (format!("Breaking up: the network loses {loss:.0}% of packets"), true)
     } else if gone > 2.0 {
-        ("Breaking up: the connection pauses. Try \u{201c}Fewer dropouts\u{201d}".into(), true)
+        ("Breaking up: the connection pauses".into(), true)
     } else if loss > 0.5 {
         (format!("{loss:.1}% of packets lost, {}", if gone < 0.3 { "all repaired" } else { "mostly repaired" }), false)
     } else if buf > 40.0 {
@@ -928,6 +1146,9 @@ fn strip(ui: &mut Ui, p: &Peer, shared: &Shared, hosting: bool) {
                 let r = ui.add(Slider::new(&mut v, range).show_value(false).trailing_fill(label == "Volume"));
                 if r.changed() {
                     value.set(v);
+                    if label == "Volume" {
+                        p.volume_by_hand.store(true, Relaxed);
+                    }
                 }
                 if r.double_clicked() {
                     value.set(if label == "Volume" { 1.0 } else { 0.0 });
@@ -949,6 +1170,7 @@ impl eframe::App for App {
             if broken && Instant::now() > l.retry {
                 self.open_audio();
             }
+            self.follow_pilot();
             self.room_screen(ui);
             ctx.request_repaint_after(Duration::from_millis(50));
         } else {
