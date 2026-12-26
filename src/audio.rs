@@ -25,10 +25,15 @@ pub struct Controls {
     /// What a closed gate leaves through, 0 to 1.
     pub gate_left: AtomicF32,
     pub compress: AtomicF32,
+    /// Our sound carries the room's click.
     pub metronome: AtomicBool,
     pub bpm: AtomicF32,
     pub beats: AtomicU32,
     pub level: AtomicF32,
+    /// How long our own sound waits between the input and output callbacks, in ms.
+    pub own_wait_ms: AtomicF32,
+    /// Samples our microphone delivers at a time.
+    pub in_block: AtomicU32,
     /// Level before the gate and gain.
     pub raw_level: AtomicF32,
     /// Times the sound card ran dry.
@@ -53,6 +58,8 @@ impl Default for Controls {
             bpm: AtomicF32::new(100.0),
             beats: 4.into(),
             level: AtomicF32::default(),
+            own_wait_ms: AtomicF32::default(),
+            in_block: 128.into(),
             raw_level: AtomicF32::default(),
             glitches: 0.into(),
             channel: 0.into(),
@@ -96,10 +103,22 @@ pub struct Audio {
     pub input: Arc<Mutex<Input>>,
 }
 
+/// Whether a device is wireless, and whether it is part of the computer.
+fn connection(d: &cpal::Device) -> (bool, bool) {
+    #[cfg(target_os = "macos")]
+    if let Ok(id) = d.id() {
+        use crate::transport::*;
+        let t = transport(id.id());
+        return (t == Transport::Bluetooth, t == Transport::BuiltIn);
+    }
+    let kind = d.description().map(|d| d.interface_type());
+    (matches!(kind, Ok(InterfaceType::Bluetooth)), matches!(kind, Ok(InterfaceType::BuiltIn)))
+}
+
 fn info(d: &cpal::Device, channels: u16) -> DeviceInfo {
     let desc = d.description().ok();
-    let name = desc.as_ref().map(|d| d.name().to_string()).unwrap_or_else(|| "Unknown device".into());
-    let bluetooth = desc.is_some_and(|d| d.interface_type() == InterfaceType::Bluetooth) || name.contains("AirPods");
+    let name = desc.map(|d| d.name().to_string()).unwrap_or_else(|| "Unknown device".into());
+    let bluetooth = connection(d).0 || name.contains("AirPods");
     let speakers = name.contains("Speaker");
     DeviceInfo { name, bluetooth, speakers, channels }
 }
@@ -131,7 +150,7 @@ fn config(ranges: Vec<cpal::SupportedStreamConfigRange>, now: Option<u32>, prefe
 fn usual_input(host: &cpal::Host) -> Option<cpal::Device> {
     let d = host.default_input_device();
     if d.as_ref().is_some_and(|d| info(d, 0).bluetooth) {
-        let built_in = |d: &cpal::Device| d.description().is_ok_and(|d| d.interface_type() == InterfaceType::BuiltIn);
+        let built_in = |d: &cpal::Device| connection(d).1;
         if let Some(b) = host.input_devices().ok().and_then(|mut all| all.find(built_in)) {
             return Some(b);
         }
@@ -139,19 +158,50 @@ fn usual_input(host: &cpal::Host) -> Option<cpal::Device> {
     d
 }
 
+/// Longest time the sent click can wait for the playing, in samples.
+const MAX_LAG: usize = RATE / 4;
+
 struct InputChain {
     cut: [LowCut; 2],
     gate: [Gate; 2],
     comp: [Compressor; 2],
-    limit: Limiter,
+    limit: [Limiter; 2],
     click: Metronome,
+    /// Recent clicks, on their way to being sent.
+    clicks: Vec<f32>,
+    at: usize,
+    lag: usize,
     on: f32,
     /// Loudest sample since last asked, before the gate and gain.
     raw: f32,
 }
 
+/// One moment of our own sound.
+struct Own {
+    send: [f32; 2],
+    voice: [f32; 2],
+    click: f32,
+}
+
 impl InputChain {
-    fn frame(&mut self, mut f: [f32; 2], c: &Controls) -> [f32; 2] {
+    fn new() -> Self {
+        Self {
+            cut: Default::default(),
+            gate: Default::default(),
+            comp: Default::default(),
+            limit: Default::default(),
+            click: Metronome::default(),
+            clicks: vec![0.0; MAX_LAG + 1],
+            at: 0,
+            lag: 0,
+            on: 0.0,
+            raw: 0.0,
+        }
+    }
+
+    /// `lag` is how long a click takes to reach our ears and our answer to it to come back in, in samples.
+    /// Sending the click that much later makes it reach friends together with what is played to it.
+    fn frame(&mut self, mut f: [f32; 2], c: &Controls, lag: usize) -> Own {
         self.on += (if c.muted.load(Relaxed) { 0.0 } else { 1.0 } - self.on) * 0.005;
         let (gain, amount) = (c.gain.get() * self.on, c.compress.get());
         for (i, x) in f.iter_mut().enumerate() {
@@ -167,12 +217,23 @@ impl InputChain {
             }
             *x *= gain;
         }
+        let mut click = 0.0;
         if c.metronome.load(Relaxed) {
-            let k = self.click.next(c.bpm.get(), c.beats.load(Relaxed));
-            f.iter_mut().for_each(|x| *x += k);
+            click = self.click.next(c.bpm.get(), c.beats.load(Relaxed));
+            // Small wobbles in the measurement must not move the beat.
+            if self.click.struck() && lag.abs_diff(self.lag) > RATE / 333 {
+                self.lag = lag.min(MAX_LAG);
+            }
+        } else {
+            self.click = Metronome::default();
         }
-        self.limit.process(&mut f);
-        f
+        self.at = (self.at + 1) % self.clicks.len();
+        self.clicks[self.at] = click;
+        let sent = self.clicks[(self.at + self.clicks.len() - self.lag) % self.clicks.len()];
+        let mut send = f.map(|x| x + sent);
+        self.limit[0].process(&mut send);
+        self.limit[1].process(&mut f);
+        Own { send, voice: f, click }
     }
 }
 
@@ -188,8 +249,10 @@ pub fn open(in_name: &str, out_name: &str, frames: u32, c: Arc<Controls>, shared
     c.broken.store(false, Relaxed);
     let listen_only = in_name == NO_INPUT;
 
-    // Our own sound travels from the input callback to the output callback for monitoring and recording.
-    let (mut own_tx, mut own_rx) = RingBuffer::<f32>::new(RATE / 4 * 2);
+    // Our own sound travels from the input callback to the output callback for monitoring and recording: left, right, click.
+    let (mut own_tx, mut own_rx) = RingBuffer::<[f32; 3]>::new(RATE / 4);
+    // Stays 0 unless a microphone opens.
+    shared.input_ms.set(0.0);
 
     let shared_out = shared.clone();
     let (c3, in_name) = (c.clone(), in_name.to_string());
@@ -204,8 +267,8 @@ pub fn open(in_name: &str, out_name: &str, frames: u32, c: Arc<Controls>, shared
         let inf = info(&dev, cfg.channels);
         let ch = cfg.channels as usize;
         let c2 = c.clone();
-        let mut chain =
-            InputChain { cut: Default::default(), gate: Default::default(), comp: Default::default(), limit: Limiter::default(), click: Metronome::default(), on: 0.0, raw: 0.0 };
+        let mut chain = InputChain::new();
+        let mut lag_ms = 0f32;
         let rate = cfg.sample_rate;
         let mut convert = (rate != RATE as u32).then(|| Resampler::new(rate, RATE as u32));
         let mut buf: Vec<f32> = Vec::with_capacity(MAX_BLOCK * 16);
@@ -219,12 +282,18 @@ pub fn open(in_name: &str, out_name: &str, frames: u32, c: Arc<Controls>, shared
                     let first = (c.channel.load(Relaxed) as usize).min(ch - 1);
                     let second = if shared.stereo.load(Relaxed) { (first + 1).min(ch - 1) } else { first };
                     let mut peak = 0f32;
+                    c.in_block.store((data.len() / ch * RATE / rate as usize) as u32, Relaxed);
+                    let round = shared.input_ms.get() + shared.output_ms.get() + c.own_wait_ms.get();
+                    lag_ms += (round - lag_ms) * if lag_ms == 0.0 { 1.0 } else { 0.02 };
+                    let lag = (lag_ms * RATE as f32 / 1000.0) as usize;
                     for part in data.chunks(MAX_BLOCK * ch) {
                         buf.clear();
                         let mut take = |f: [f32; 2]| {
-                            let y = chain.frame(f, &c);
-                            peak = peak.max(y[0].abs()).max(y[1].abs());
-                            buf.extend(y);
+                            let own = chain.frame(f, &c, lag);
+                            let [l, r] = own.voice;
+                            let _ = own_tx.push([l, r, own.click]);
+                            peak = peak.max(l.abs()).max(r.abs());
+                            buf.extend(own.send);
                         };
                         for f in part.chunks_exact(ch).map(|f| [f[first], f[second]]) {
                             match &mut convert {
@@ -235,7 +304,6 @@ pub fn open(in_name: &str, out_name: &str, frames: u32, c: Arc<Controls>, shared
                         if let Ok(mut m) = mic.try_lock() {
                             m.push(&buf);
                         }
-                        buf.iter().for_each(|v| _ = own_tx.push(*v));
                     }
                     c.level.meter(peak);
                     c.raw_level.meter(std::mem::take(&mut chain.raw));
@@ -256,6 +324,8 @@ pub fn open(in_name: &str, out_name: &str, frames: u32, c: Arc<Controls>, shared
     let mut stereo = vec![0f32; 8192 * 2];
     let mut converted = vec![0f32; 8192 * 2];
     let mut own = vec![0f32; 8192 * 2];
+    let mut clicks = vec![0f32; 8192];
+    let mut limit = Limiter::default();
     let mut due = f64::MAX;
     let stream = out_dev
         .build_output_stream(
@@ -277,12 +347,25 @@ pub fn open(in_name: &str, out_name: &str, frames: u32, c: Arc<Controls>, shared
                     data.fill(0.0);
                     return;
                 };
-                while own_rx.slots() > n * 2 + RATE / 50 * 2 {
+                // Only what the microphone's next block may take to arrive. Anything more would be heard as delay.
+                let enough = n + c.in_block.load(Relaxed) as usize + 16;
+                while own_rx.slots() > enough {
                     let _ = own_rx.pop();
                 }
+                c.own_wait_ms.set(own_rx.slots() as f32 * 1000.0 / RATE as f32);
                 let me = &mut own[..n * 2];
-                me.iter_mut().for_each(|v| *v = own_rx.pop().unwrap_or(0.0));
+                for (m, k) in me.chunks_exact_mut(2).zip(&mut clicks) {
+                    let [l, r, click] = own_rx.pop().unwrap_or_default();
+                    m.copy_from_slice(&[l, r]);
+                    *k = click;
+                }
                 mix.render(buf, me, c.monitor.get(), now);
+                // Whoever carries the click hears it whether or not they hear themselves.
+                let loud = shared.master.get();
+                for (f, k) in buf.chunks_exact_mut(2).zip(&clicks) {
+                    f.iter_mut().for_each(|x| *x += k * loud);
+                    limit.process(f);
+                }
                 let ready: &[f32] = match &mut convert {
                     Some(r) => {
                         r.pull(buf, converted);
@@ -312,12 +395,55 @@ pub fn open(in_name: &str, out_name: &str, frames: u32, c: Arc<Controls>, shared
     } else {
         let slot = input.clone();
         std::thread::spawn(move || {
-            let r = match open_input() {
-                Ok((s, i)) => Input::Ready(i, s),
-                Err(e) => Input::Off(format!("Listening only. {e}")),
-            };
-            *slot.lock().unwrap() = r;
+            // Opening can outlast the wish for it while the system asks for permission, and a
+            // microphone cannot always be opened twice, so one at a time, and only if still wanted.
+            static ONE: Mutex<()> = Mutex::new(());
+            let _one = ONE.lock();
+            if Arc::strong_count(&slot) > 1 {
+                let r = match open_input() {
+                    Ok((s, i)) => Input::Ready(i, s),
+                    Err(e) => Input::Off(format!("Listening only. {e}")),
+                };
+                *slot.lock().unwrap() = r;
+            }
+            drop(slot);
         });
     }
     Ok(Audio { _output: stream, output, input })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn play(chain: &mut InputChain, c: &Controls, x: f32, lag: usize) -> Vec<Own> {
+        (0..RATE).map(|_| chain.frame([x; 2], c, lag)).collect()
+    }
+
+    fn loudest(v: &[Own], f: fn(&Own) -> f32) -> f32 {
+        v.iter().map(f).fold(0.0, |m, x| m.max(x.abs()))
+    }
+
+    #[test]
+    fn click_is_sent_while_muted_and_apart_from_our_own_sound() {
+        let (mut chain, c) = (InputChain::new(), Controls::default());
+        c.muted.store(true, Relaxed);
+        c.metronome.store(true, Relaxed);
+        let v = play(&mut chain, &c, 0.5, 0);
+        assert!(loudest(&v, |o| o.send[0]) > 0.2 && loudest(&v, |o| o.click) > 0.2);
+        assert_eq!(loudest(&v, |o| o.voice[0]), 0.0, "hearing myself must not include the click");
+        c.metronome.store(false, Relaxed);
+        play(&mut chain, &c, 0.0, 0);
+        assert_eq!(loudest(&play(&mut chain, &c, 0.0, 0), |o| o.send[0]), 0.0);
+    }
+
+    #[test]
+    fn click_is_sent_as_late_as_the_answer_to_it() {
+        let (mut chain, c) = (InputChain::new(), Controls::default());
+        c.metronome.store(true, Relaxed);
+        let v = play(&mut chain, &c, 0.0, 960);
+        for i in 960..v.len() {
+            assert!((v[i].send[0] - v[i - 960].click).abs() < 1e-4, "{i}");
+        }
+    }
 }

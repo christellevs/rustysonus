@@ -32,6 +32,10 @@ To hear it cope with bad WiFi alone, start a room, copy its invite, then run:
 
     rustysonus partner "INVITE" --bad-wifi
 
+**Test my microphone and headphones**, on the first screen, records you for four seconds and plays it back. It also says when your headphones play too late to keep time with others, as Bluetooth ones do.
+
+The metronome is shared: anyone in the room can start, stop or change it, and everyone hears it, whether or not they use *Hear myself*.
+
 Use wired headphones. Without them, the app closes your microphone while only your speakers are heard, which also cuts very quiet playing.
 
 ## What it does about bad WiFi
@@ -52,25 +56,27 @@ While **Automatic** is on, which it is unless you turn it off, the app keeps adj
 - **Each friend's volume**, so nobody is much louder than the rest.
 - **Room noise and speaker echo.** Steady noise is turned down. Without headphones, what your speakers play is kept out of your microphone.
 - **Quality**, by how many people are listening and how well it reaches them.
-- **Sound card buffer**, when your computer is too busy to keep up.
+- **Sound card buffer.** It starts small, shrinks after rooms without trouble, and grows when your computer is too busy to keep up.
 
 Moving a control yourself keeps that one as you set it. Press **Automatic** to hand it back.
 
 ## Measured against SonoBus
 
-`bench/run.sh` runs SonoBus's own C++ audio engine (1.7.2) and this one through the same simulated networks. Delay is measured from the sound itself. It includes 10 ms of network, but no sound card. Averages of three 60-second runs; "damaged" is the share of 20 ms slices that no longer match the original.
+`sh bench/run.sh` runs SonoBus's own C++ audio engine (1.7.2) and this one through the same simulated networks. Delay is measured from the sound itself. It includes 10 ms of network, but no sound card. Averages of three 60-second runs; "damaged" is the share of 20 ms slices that no longer match the original.
 
 | Network | This, default | SonoBus, Auto (its default) |
 |---|---|---|
 | Ethernet | 19 ms, 0.0% damaged | 22 ms, 0.2% |
-| Good WiFi | 30 ms, 0.7% | 42 ms, 1.6% |
-| Bad WiFi | 73 ms, 1.4% | 111 ms, 4.5% |
-| Awful WiFi | 138 ms, 2.5% | 114 ms, 13.8% |
-| Awful for 20 s, then fine: delay at the end | 24 ms | 106 ms |
+| Good WiFi | 26 ms, 1.1% | 42 ms, 1.6% |
+| Bad WiFi | 44 ms, 4.2% | 111 ms, 4.5% |
+| Awful WiFi | 77 ms, 8.5% | 114 ms, 13.8% |
+| Awful for 20 s, then fine: delay at the end | 23 ms | 106 ms |
+
+"Default" is where **Automatic** starts with near friends. It adds delay when there are dropouts, which the comparison leaves out. Moving the slider to *Fewer dropouts* does the same.
 
 Limits of this comparison: the networks are simulated, SonoBus's automatic buffer rules were re-created from its source around its real engine, and a fixed 80 ms SonoBus buffer damages less on good and bad WiFi (0.0% and 0.3%) at 96 and 126 ms.
 
-    bench/run.sh 60 11 12 13 > bench/out/all.tsv && python3 bench/summary.py bench/out/all.tsv
+    sh bench/run.sh 60 11 12 13 > bench/out/all.tsv && python3 bench/summary.py bench/out/all.tsv
 
 ## Not here yet
 

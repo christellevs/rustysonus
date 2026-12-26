@@ -111,6 +111,11 @@ impl Metronome {
         let hz = if self.beat == 0 { 1500.0 } else { 1000.0 };
         (std::f32::consts::TAU * hz * self.t).sin() * (-self.t * 90.0).exp() * 0.5
     }
+
+    /// Whether the last sample began a beat.
+    pub fn struck(&self) -> bool {
+        self.t <= 1.0 / SR
+    }
 }
 
 const HALF: usize = 16;

@@ -1,6 +1,11 @@
 //! Real sockets, real threads, real time: a server and two people on this machine.
 
-use rustysonus::{mixer::Mixer, server::Server, session::*, state::now_ms};
+use rustysonus::{
+    mixer::Mixer,
+    server::Server,
+    session::*,
+    state::{Shared, now_ms},
+};
 use std::{
     f32::consts::TAU,
     sync::{
@@ -204,4 +209,82 @@ fn finds_the_right_server_among_several() {
     while !(wait_connected(&ha) && wait_connected(&hb)) {
         assert!(t.elapsed() < Duration::from_secs(20));
     }
+}
+
+fn soon(what: &str, ok: impl Fn() -> bool) {
+    let t = Instant::now();
+    while !ok() {
+        assert!(t.elapsed() < Duration::from_secs(15), "never happened: {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn anyone_can_change_the_metronome() {
+    let room = Room::new();
+    let wifi = Impair { loss: 0.10, burst: 3, freeze_every_ms: 900.0, freeze_ms: 40.0 };
+    let (ha, _a, _ma) = room.enter("Sam", "", Some(wifi), false);
+    let (hb, _b, _mb) = room.enter("Alex", "", None, false);
+    let (a, b) = (&ha.shared, &hb.shared);
+    let beat = |s: &Shared| *s.beat.lock().unwrap();
+    let tempo = |s: &Shared| (beat(s).bpm, beat(s).beats);
+    assert!(wait_connected(&ha) && wait_connected(&hb));
+    b.start_beat(true);
+    assert!(!b.beat_on(), "nobody has a microphone yet");
+
+    // Only Sam has one, so Sam's sound carries the click that Alex starts.
+    a.input_ms.set(3.0);
+    soon("Alex may start it", || b.next_keeper() == Some(a.me));
+    b.start_beat(true);
+    soon("it runs for both", || a.beat_on() && b.beat_on() && a.beat.lock().unwrap().keeper == a.me);
+
+    b.tune_beat(140.0, 3);
+    soon("Sam follows Alex", || tempo(a) == (140.0, 3));
+    a.tune_beat(90.0, 4);
+    soon("Alex follows Sam", || tempo(b) == (90.0, 4));
+
+    // Both at once must end up the same.
+    a.tune_beat(100.0, 4);
+    b.tune_beat(200.0, 4);
+    soon("they agree", || beat(a) == beat(b));
+
+    let (hc, _c, _mc) = room.enter("Robin", "", None, false);
+    let c = &hc.shared;
+    soon("someone late hears about it", || c.beat_on() && beat(c) == beat(b));
+    c.start_beat(false);
+    soon("Robin stops it for all", || !a.beat_on() && !b.beat_on());
+
+    c.start_beat(true);
+    soon("it runs again", || b.beat_on() && c.beat_on());
+    drop(ha);
+    soon("it stops when Sam leaves", || !b.beat_on() && !c.beat_on());
+}
+
+#[test]
+fn eight_play_together() {
+    let room = Room::new();
+    let mut all: Vec<_> = (0..8).map(|i| room.enter(&format!("Player {i}"), "", None, false)).collect();
+    let connected = |h: &Handle| h.shared.peers.read().unwrap().iter().filter(|p| p.connected.load(Relaxed)).count();
+    soon("everyone is connected to everyone", || all.iter().all(|p| connected(&p.0) == 7));
+    // Sound cards call on time, so this has to as well.
+    rustysonus::hurry::hurry();
+    let (start, mut out) = (Instant::now(), [0f32; BLOCK * 2]);
+    for k in 0..6 * 48000 / BLOCK {
+        for (n, (_, mic, mix)) in all.iter_mut().enumerate() {
+            let mut b = [0f32; BLOCK * 2];
+            for (i, f) in b.chunks_exact_mut(2).enumerate() {
+                f.fill((TAU * (220.0 + 40.0 * n as f32) * ((k * BLOCK + i) % 48000) as f32 / 48000.0).sin() * 0.1);
+            }
+            mic.push(&b);
+            mix.render(&mut out, &[], 0.0, now_ms());
+        }
+        let due = start + Duration::from_secs_f64((k + 1) as f64 * BLOCK as f64 / 48000.0);
+        thread::sleep(due.saturating_duration_since(Instant::now()));
+    }
+    let peers: Vec<_> = all.iter().flat_map(|p| p.0.shared.peers.read().unwrap().clone()).collect();
+    let mean = |f: fn(&rustysonus::state::Peer) -> f32| peers.iter().map(|p| f(p)).sum::<f32>() / peers.len() as f32;
+    let (buffer, lost) = (mean(|p| p.buffer.get()), mean(|p| p.loss.get()));
+    println!("eight: buffer {buffer:.1} ms, lost {:.2}%, concealed {:.2}%", lost * 100.0, mean(|p| p.concealed.get()) * 100.0);
+    assert_eq!(peers.len(), 56);
+    assert!(lost < 0.02, "{lost}");
 }

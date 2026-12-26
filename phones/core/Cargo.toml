@@ -1,0 +1,19 @@
+[package]
+name = "rustysonus-phone"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "What the iPhone and Android apps share: rooms, sound and settings"
+
+[lib]
+name = "rustysonus_phone"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+rustysonus = { path = "../..", default-features = false, features = ["devices"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1.1"

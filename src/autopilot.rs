@@ -41,6 +41,8 @@ pub struct Friend {
     pub concealed: f32,
     /// Share of our packets they lose, 0 to 1.
     pub their_loss: f32,
+    /// Their sound carries the metronome, so its level says little about them.
+    pub clicks: bool,
 }
 
 pub struct Seen<'a> {
@@ -233,16 +235,16 @@ impl Autopilot {
         self.plan.friends.clear();
         for f in s.friends {
             let far = ((f.delay_ms - TIGHT_MS) / (FAR_MS - TIGHT_MS)).clamp(0.0, 1.0);
-            let t = self.friends.entry(f.id).or_insert_with(|| Tuning { volume: Leveler::new(), smoothness: 0.7, nudge: 0.0 });
+            let t = self.friends.entry(f.id).or_insert_with(|| Tuning { volume: Leveler::new(), smoothness: 0.5, nudge: 0.0 });
             if f.concealed > 0.015 {
                 t.nudge = (t.nudge + 0.05 * dt).min(0.3);
             } else if f.concealed < 0.005 {
                 t.nudge = (t.nudge - 0.01 * dt).max(0.0);
             }
-            // Close friends get the shortest delay. With far ones timing is lost anyway, so clean sound comes first.
-            let want = (0.65 + 0.3 * far + t.nudge).min(1.0);
+            // Little delay comes first. With far friends timing is lost anyway, so clean sound counts for more.
+            let want = (0.35 + 0.3 * far + t.nudge).min(1.0);
             t.smoothness += (want - t.smoothness).clamp(-0.1 * dt, 0.1 * dt);
-            let volume = t.volume.step(db(f.level), f.volume.max(0.05), MIC_TARGET, (-6.0, 6.0), dt);
+            let volume = if f.clicks { f.volume } else { t.volume.step(db(f.level), f.volume.max(0.05), MIC_TARGET, (-6.0, 6.0), dt) };
             self.plan.friends.insert(f.id, Tuned { smoothness: t.smoothness, volume });
         }
     }
@@ -292,7 +294,7 @@ mod tests {
     const DT: f32 = 0.02;
 
     fn friend(delay_ms: f32) -> Friend {
-        Friend { id: 1, level: 0.0, volume: 1.0, delay_ms, concealed: 0.0, their_loss: 0.0 }
+        Friend { id: 1, level: 0.0, volume: 1.0, delay_ms, concealed: 0.0, their_loss: 0.0, clicks: false }
     }
 
     fn seen(mic_db: f32, friends: &[Friend]) -> Seen<'_> {
@@ -333,6 +335,17 @@ mod tests {
             volume = a.step(&seen(-80.0, &f), DT).friends[&1].volume;
         }
         assert!((0.7..1.4).contains(&volume), "{volume}");
+    }
+
+    #[test]
+    fn carrying_the_metronome_does_not_lower_a_friend() {
+        let mut a = Autopilot::new(1.0, 128);
+        let mut volume = 1.5;
+        for i in 0..1500 {
+            let f = [Friend { level: from_db(if i % 25 < 3 { -3.0 } else { -70.0 }), volume, clicks: true, ..friend(12.0) }];
+            volume = a.step(&seen(-80.0, &f), DT).friends[&1].volume;
+        }
+        assert_eq!(volume, 1.5);
     }
 
     #[test]
@@ -379,7 +392,7 @@ mod tests {
         let f = [friend(12.0), Friend { id: 2, ..friend(90.0) }];
         (0..1000).for_each(|_| _ = a.step(&seen(-80.0, &f), DT));
         let s = |id| a.plan.friends[&id].smoothness;
-        assert!(s(1) < 0.68 && s(2) > 0.9, "{} {}", s(1), s(2));
+        assert!(s(1) < 0.4 && s(2) > 0.6, "{} {}", s(1), s(2));
     }
 
     #[test]

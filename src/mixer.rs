@@ -45,6 +45,8 @@ pub struct Mixer {
     pub voices: Vec<Box<Voice>>,
     pub limiter: Limiter,
     pub record: Option<Producer<Chunk>>,
+    /// Interleaved stereo to play on top.
+    pub play: Option<Consumer<f32>>,
     pub clock: u64,
     pub tmp: Vec<f32>,
     pub wide: Vec<f32>,
@@ -66,6 +68,26 @@ impl Voice {
 }
 
 impl Mixer {
+    pub fn new(shared: Arc<Shared>, changes: Consumer<Change>, trash: Producer<Box<Voice>>) -> Self {
+        Self {
+            shared,
+            changes,
+            trash,
+            voices: Vec::with_capacity(64),
+            limiter: Default::default(),
+            record: None,
+            play: None,
+            clock: 0,
+            tmp: vec![0.0; MAX_BLOCK * 2],
+            wide: vec![0.0; MAX_BLOCK * 2],
+        }
+    }
+
+    /// A mixer without a room.
+    pub fn alone(shared: Arc<Shared>) -> Self {
+        Self::new(shared, rtrb::RingBuffer::new(1).1, rtrb::RingBuffer::new(1).0)
+    }
+
     pub fn add_record(&mut self, p: Option<Producer<Chunk>>) -> Option<Producer<Chunk>> {
         self.clock = 0;
         std::mem::replace(&mut self.record, p)
@@ -103,6 +125,9 @@ impl Mixer {
         out.fill(0.0);
         for (o, m) in out.iter_mut().zip(me) {
             *o = m * monitor;
+        }
+        if let Some(p) = &mut self.play {
+            out.iter_mut().for_each(|o| *o += p.pop().unwrap_or(0.0));
         }
         let solo = self.voices.iter().any(|v| v.peer.solo.load(Relaxed));
         for v in &mut self.voices {

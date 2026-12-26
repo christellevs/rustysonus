@@ -4,7 +4,7 @@ use crate::{codec::*, crypto::*, mixer::*, playout::MAX_DEPTH, state::*, wire::*
 use rtrb::{Consumer, Producer, RingBuffer};
 use snow::HandshakeState;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     net::{Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket},
     sync::{
@@ -152,17 +152,26 @@ pub enum Command {
 /// Where the input callback puts processed audio, as interleaved stereo.
 pub struct Mic {
     ring: Producer<f32>,
-    wake: Thread,
+    /// Who sends it on. Nobody, when only recording.
+    wake: Option<Thread>,
 }
 
 impl Mic {
+    /// Keeps the sound instead of sending it, until `len` samples are full.
+    pub fn tape(len: usize) -> (Self, Consumer<f32>) {
+        let (ring, take) = RingBuffer::new(len);
+        (Self { ring, wake: None }, take)
+    }
+
     pub fn push(&mut self, stereo: &[f32]) {
         if self.ring.slots() >= stereo.len() {
             for s in stereo {
                 let _ = self.ring.push(*s);
             }
         }
-        self.wake.unpark();
+        if let Some(w) = &self.wake {
+            w.unpark();
+        }
     }
 }
 
@@ -196,6 +205,14 @@ fn open_socket(port: u16) -> io::Result<UdpSocket> {
     let _ = s.set_send_buffer_size(1 << 19);
     // Expedited forwarding: WiFi access points map this to their voice queue.
     let _ = s.set_tos_v4(0xB8);
+    // Apple systems choose the queue by service type instead.
+    #[cfg(target_vendor = "apple")]
+    unsafe {
+        use std::os::fd::AsRawFd;
+        let voice: libc::c_int = 4;
+        const SO_NET_SERVICE_TYPE: libc::c_int = 0x1116;
+        libc::setsockopt(s.as_raw_fd(), libc::SOL_SOCKET, SO_NET_SERVICE_TYPE, &raw const voice as _, size_of_val(&voice) as _);
+    }
     s.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
     let s: UdpSocket = s.into();
     s.set_read_timeout(Some(Duration::from_millis(5)))?;
@@ -272,6 +289,8 @@ pub fn start(cfg: Config) -> io::Result<(Handle, Mic, Mixer)> {
         changes: change_tx,
         trash: trash_rx,
         unacked: vec![],
+        beat_sent: Beat::default(),
+        gone: HashSet::new(),
     };
     threads.push(sender);
     let stop2 = stop.clone();
@@ -279,21 +298,12 @@ pub fn start(cfg: Config) -> io::Result<(Handle, Mic, Mixer)> {
     // The sender holds the impairment channel, so it must finish before that thread can.
     threads.reverse();
 
-    let mixer = Mixer {
-        shared: shared.clone(),
-        changes: change_rx,
-        trash: trash_tx,
-        voices: Vec::with_capacity(64),
-        limiter: Default::default(),
-        record: None,
-        clock: 0,
-        tmp: vec![0.0; MAX_BLOCK * 2],
-        wide: vec![0.0; MAX_BLOCK * 2],
-    };
-    Ok((Handle { shared, commands: cmd_tx, stop, threads }, Mic { ring: mic_tx, wake }, mixer))
+    let mixer = Mixer::new(shared.clone(), change_rx, trash_tx);
+    Ok((Handle { shared, commands: cmd_tx, stop, threads }, Mic { ring: mic_tx, wake: Some(wake) }, mixer))
 }
 
 fn send_loop(mut mic: Consumer<f32>, out: Arc<Outbox>, links: Links, shared: Arc<Shared>, stop: Arc<AtomicBool>) {
+    crate::hurry::hurry();
     let mut encoders = [Encoder::new(1, 96).expect("valid settings"), Encoder::new(2, 96).expect("valid settings")];
     let mut set = [96u32; 2];
     let mut history: VecDeque<Vec<u8>> = VecDeque::new();
@@ -379,14 +389,17 @@ struct Net {
     changes: Producer<Change>,
     trash: Consumer<Box<Voice>>,
     unacked: Vec<Unacked>,
+    beat_sent: Beat,
+    gone: HashSet<u64>,
 }
 
 impl Net {
     fn run(mut self, socket: UdpSocket, commands: mpsc::Receiver<Command>, stop: Arc<AtomicBool>) {
+        crate::hurry::hurry();
         let mut buf = [0u8; 2048];
         let mut plain = [0u8; 2048];
         let (mut join_at, mut tick_at, mut report_at) = (Instant::now(), Instant::now(), Instant::now());
-        let mut heard_server = Instant::now();
+        let (mut heard_server, mut beat_at) = (Instant::now(), Instant::now());
         while !stop.load(Relaxed) {
             if let Ok((n, from)) = socket.recv_from(&mut buf) {
                 let at = now_ms();
@@ -415,15 +428,22 @@ impl Net {
                 }
                 while self.trash.pop().is_ok() {}
             }
+            let beat = *self.shared.beat.lock().unwrap();
+            if beat != self.beat_sent && now >= beat_at {
+                // Dragging the tempo makes many changes a second.
+                beat_at = now + Duration::from_millis(50);
+                self.beat_sent = beat;
+                self.links.read().unwrap().iter().for_each(|l| self.tell_beat(l));
+            }
             if now >= report_at {
                 report_at = now + Duration::from_millis(100);
                 self.report();
             }
         }
-        for l in self.links.read().unwrap().iter() {
-            for _ in 0..3 {
-                self.tell(l, &[M_BYE]);
-            }
+        // Bad WiFi loses packets several at a time, so the copies are spread out.
+        for _ in 0..3 {
+            self.links.read().unwrap().iter().for_each(|l| self.tell(l, &[M_BYE]));
+            thread::sleep(Duration::from_millis(10));
         }
         self.out.raw(&[LEAVE], self.server());
         self.links.write().unwrap().clear();
@@ -496,7 +516,8 @@ impl Net {
                     let public = r.addr()?;
                     let mut found = r.addrs()?;
                     found.push(public);
-                    if id == self.shared.me {
+                    // The server may list someone for a moment after they said goodbye. Everyone returns under a new id.
+                    if id == self.shared.me || self.gone.contains(&id) {
                         continue;
                     }
                     let c = self.contacts.entry(id).or_insert_with(|| {
@@ -601,7 +622,20 @@ impl Net {
         v.extend_from_slice(&self.shared.input_ms.get().to_le_bytes());
         v.extend(self.cfg.name.bytes().take(60));
         self.tell(l, &v);
+        // Repeated along with the rest, so losing one or arriving late does no harm.
+        self.tell_beat(l);
         self.ping(l);
+    }
+
+    fn tell_beat(&self, l: &Link) {
+        let b = *self.shared.beat.lock().unwrap();
+        let mut v = vec![M_BEAT];
+        v.extend_from_slice(&b.turn.to_le_bytes());
+        v.extend_from_slice(&b.by.to_le_bytes());
+        v.extend_from_slice(&b.keeper.to_le_bytes());
+        v.extend_from_slice(&b.bpm.to_le_bytes());
+        v.push(b.beats as u8);
+        self.tell(l, &v);
     }
 
     fn ping(&self, l: &Link) {
@@ -671,7 +705,23 @@ impl Net {
                 let n = r.u32()?;
                 self.unacked.retain(|u| u.to != id || u.id != n);
             }
-            M_BYE => self.forget(id),
+            M_BEAT => {
+                let (turn, by, keeper) = (r.u32()?, r.u64()?, r.u64()?);
+                // Nobody gets this far by hand, and nobody could change it after.
+                if turn > u32::MAX / 2 {
+                    return None;
+                }
+                let new = Beat { turn, by, keeper, ..Beat::new(r.f32()?, r.u8()? as u32) };
+                c.peer.shares_beat.store(true, Relaxed);
+                let mut now = self.shared.beat.lock().unwrap();
+                if new.newer_than(&now) {
+                    *now = new;
+                }
+            }
+            M_BYE => {
+                self.gone.insert(id);
+                self.forget(id);
+            }
             _ => {}
         }
         Some(())

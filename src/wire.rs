@@ -24,6 +24,7 @@ pub const M_INFO: u8 = 4;
 pub const M_CHAT: u8 = 5;
 pub const M_CHAT_ACK: u8 = 6;
 pub const M_BYE: u8 = 7;
+pub const M_BEAT: u8 = 8;
 
 pub struct Reader<'a>(pub &'a [u8]);
 

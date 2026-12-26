@@ -1,18 +1,24 @@
-#[cfg(feature = "app")]
+#[cfg(feature = "devices")]
 pub mod audio;
 #[cfg(feature = "sound")]
 pub mod autopilot;
+#[cfg(feature = "devices")]
+pub mod check;
 #[cfg(feature = "sound")]
 pub mod codec;
 pub mod crypto;
 #[cfg(feature = "sound")]
 pub mod dsp;
+#[cfg(feature = "sound")]
+pub mod hurry;
 pub mod invite;
 pub mod local_link;
 #[cfg(feature = "sound")]
 pub mod mixer;
 #[cfg(feature = "sound")]
 pub mod partner;
+#[cfg(feature = "devices")]
+pub mod pilot;
 #[cfg(feature = "sound")]
 pub mod playout;
 #[cfg(feature = "sound")]
@@ -23,4 +29,6 @@ pub mod server;
 #[cfg(feature = "sound")]
 pub mod session;
 pub mod state;
+#[cfg(all(feature = "devices", target_os = "macos"))]
+mod transport;
 pub mod wire;

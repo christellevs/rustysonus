@@ -3,19 +3,16 @@
 use crate::links;
 use crate::ui::*;
 use eframe::egui::*;
-use rustysonus::{audio::*, autopilot::*, invite::Invite, local_link::LocalLink, mixer::Mixer, record::Recorder, router::*, server, session::*, state::*};
+use rustysonus::{audio::*, autopilot::*, check::*, invite::Invite, local_link::LocalLink, mixer::Mixer, pilot::*, record::Recorder, router::*, server, session::*, state::*};
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
-
-/// Where rooms meet unless told otherwise. It introduces people and passes on sound it cannot understand.
-const MEET: &str = "46.225.26.245";
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
@@ -27,6 +24,8 @@ struct Settings {
     input: String,
     output: String,
     frames: u32,
+    /// Rooms to go before a shorter buffer is tried again.
+    frames_wait: u32,
     kbps: u32,
     stereo: bool,
     channel: u32,
@@ -63,7 +62,8 @@ impl Default for Settings {
             host: false,
             input: String::new(),
             output: String::new(),
-            frames: 128,
+            frames: FIRST_FRAMES,
+            frames_wait: 0,
             kbps: 96,
             stereo: false,
             channel: 0,
@@ -155,92 +155,12 @@ fn debug_router() -> Option<Where> {
     (cfg!(debug_assertions) && std::env::var_os("SBR_NO_ROUTER").is_some()).then(|| Where { pmp: None, upnp: nowhere, trust: vec![] })
 }
 
-/// Runs the autopilot apart from the window, which may be hidden and then draws nothing.
-struct Pilot {
-    by_hand: Arc<Mutex<ByHand>>,
-    plan: Arc<Mutex<Plan>>,
-    speakers: Arc<AtomicBool>,
-    frames: Arc<AtomicU32>,
-    stop: Arc<AtomicBool>,
-}
-
-impl Pilot {
-    fn start(shared: Arc<Shared>, c: Arc<Controls>, set: &Settings) -> Self {
-        let me = Self { by_hand: Arc::new(Mutex::new(set.by_hand)), plan: Arc::default(), speakers: Arc::default(), frames: Arc::new(set.frames.into()), stop: Arc::default() };
-        let mut auto = Autopilot::new(set.gain, set.frames);
-        let (by_hand, plan, speakers, frames, stop) = (me.by_hand.clone(), me.plan.clone(), me.speakers.clone(), me.frames.clone(), me.stop.clone());
-        std::thread::spawn(move || {
-            let mut last = Instant::now();
-            while !stop.load(Relaxed) {
-                std::thread::sleep(Duration::from_millis(20));
-                let dt = last.elapsed().as_secs_f32().min(0.2);
-                last = Instant::now();
-                let hand = *by_hand.lock().unwrap();
-                if hand.level {
-                    auto.set_gain(c.gain.get());
-                }
-                let peers = shared.peers.read().unwrap().clone();
-                let friends: Vec<Friend> = peers
-                    .iter()
-                    .filter(|p| p.connected.load(Relaxed))
-                    .map(|p| Friend {
-                        id: p.id,
-                        level: p.level.get(),
-                        volume: if p.muted.load(Relaxed) { 0.0 } else { p.volume.get() },
-                        delay_ms: shared.delay_from(p),
-                        concealed: p.concealed.get(),
-                        their_loss: p.their_loss.get(),
-                    })
-                    .collect();
-                let now = auto.step(
-                    &Seen {
-                        mic: c.raw_level.get(),
-                        muted: c.muted.load(Relaxed),
-                        speakers: speakers.load(Relaxed),
-                        glitches: c.glitches.load(Relaxed),
-                        frames: frames.load(Relaxed),
-                        friends: &friends,
-                    },
-                    dt,
-                );
-                if !hand.level {
-                    c.gain.set(now.gain);
-                }
-                if !hand.noise {
-                    let (at, left) = now.gate.unwrap_or((c.gate_db.get(), 0.0));
-                    c.gate_db.set(at);
-                    c.gate_left.set(left);
-                    c.gate.store(now.gate.is_some(), Relaxed);
-                }
-                if !hand.quality {
-                    shared.kbps.store(now.kbps, Relaxed);
-                }
-                for p in &peers {
-                    let Some(t) = now.friends.get(&p.id) else { continue };
-                    if !hand.delay {
-                        p.smoothness.set(t.smoothness);
-                    }
-                    if !p.volume_by_hand.load(Relaxed) && !p.muted.load(Relaxed) {
-                        p.volume.set(t.volume);
-                    }
-                }
-                *plan.lock().unwrap() = now.clone();
-            }
-        });
-        me
-    }
-}
-
-impl Drop for Pilot {
-    fn drop(&mut self) {
-        self.stop.store(true, Relaxed);
-    }
-}
-
 /// Everything that exists only while in a room. Audio is dropped first, so callbacks stop before the rest.
 struct Live {
     pilot: Pilot,
     glitches_before: u32,
+    /// The buffer grew during this stay.
+    raised: bool,
     since: Instant,
     audio: Result<Audio, String>,
     recorder: Option<Recorder>,
@@ -309,6 +229,8 @@ pub struct App {
     password: String,
     pasted: String,
     offered: Option<Invite>,
+    /// The person trying their own sound before joining.
+    check: Option<Result<SoundCheck, String>>,
     controls: Arc<Controls>,
     live: Option<Live>,
     error: Option<String>,
@@ -347,6 +269,7 @@ impl App {
             password: String::new(),
             pasted: String::new(),
             offered: None,
+            check: None,
             controls: Arc::default(),
             live: None,
             error: None,
@@ -359,6 +282,9 @@ impl App {
         #[cfg(debug_assertions)]
         if let Ok(p) = std::env::var("SBR_SHOT") {
             a.settings_open = std::env::var_os("SBR_SETTINGS").is_some();
+            if std::env::var_os("SBR_CHECK").is_some() {
+                a.check = Some(SoundCheck::start(&std::env::var("SBR_INPUT").unwrap_or_default(), "", a.set.frames, 0));
+            }
             if let Ok(name) = std::env::var("SBR_START") {
                 a.set = Settings { name, input: std::env::var("SBR_INPUT").unwrap_or_default(), ..Settings::load() };
                 a.start_room();
@@ -386,8 +312,6 @@ impl App {
             c.gate_left.set(0.0);
         }
         c.compress.set(s.compress);
-        c.bpm.set(s.bpm);
-        c.beats.store(s.beats, Relaxed);
         c.channel.store(s.channel, Relaxed);
         if let Some(l) = &self.live {
             let h = &l.handle.shared;
@@ -452,13 +376,17 @@ impl App {
 
     fn enter(&mut self, title: String, room: String, password: String, server: String, invite: Option<Invite>, hosting: Option<Host>) {
         self.error = None;
+        // Some devices cannot be opened twice.
+        self.check = None;
         self.set.save();
         match start(Config { name: self.set.name.trim().into(), room, password, server, ..Default::default() }) {
             Ok((handle, mic, mixer)) => {
                 self.controls.muted.store(false, Relaxed);
+                *handle.shared.beat.lock().unwrap() = Beat { by: handle.shared.me, ..Beat::new(self.set.bpm, self.set.beats) };
                 self.live = Some(Live {
-                    pilot: Pilot::start(handle.shared.clone(), self.controls.clone(), &self.set),
+                    pilot: Pilot::start(handle.shared.clone(), self.controls.clone(), self.set.by_hand, self.set.gain, self.set.frames),
                     glitches_before: self.controls.glitches.load(Relaxed),
+                    raised: false,
                     since: Instant::now(),
                     audio: Err("Starting sound…".into()),
                     recorder: None,
@@ -511,6 +439,7 @@ impl App {
         }
         if !hand.buffer && plan.frames > self.set.frames && l.pilot.frames.load(Relaxed) == self.set.frames {
             self.set.frames = plan.frames;
+            self.live.as_mut().unwrap().raised = true;
             self.open_audio();
         }
     }
@@ -519,12 +448,9 @@ impl App {
         self.stop_recording();
         if let Some(l) = &self.live
             && !self.set.by_hand.buffer
-            && self.set.frames > 128
-            && l.since.elapsed() > Duration::from_secs(120)
-            && self.controls.glitches.load(Relaxed) == l.glitches_before
         {
-            // Changing it interrupts the sound, so a shorter buffer waits for the next room.
-            self.set.frames /= 2;
+            let clean = l.since.elapsed() > Duration::from_secs(120) && self.controls.glitches.load(Relaxed) - l.glitches_before < 3;
+            (self.set.frames, self.set.frames_wait) = next_frames(self.set.frames, self.set.frames_wait, l.raised, clean);
         }
         self.live = None;
         self.set.save();
@@ -566,6 +492,8 @@ impl App {
                 ui.label(soft("Plug in wired headphones first, to avoid echo and delay."));
                 ui.add_space(8.0);
                 field(ui, "Your name", &mut self.set.name, "What friends will see", false);
+                ui.add_space(6.0);
+                self.sound_check(ui);
                 ui.add_space(10.0);
                 match self.offered.clone() {
                     Some(i) => self.offer(ui, i),
@@ -576,6 +504,60 @@ impl App {
                 }
             });
         });
+    }
+
+    fn sound_check(&mut self, ui: &mut Ui) {
+        let (mut again, mut close) = (false, false);
+        match &mut self.check {
+            None => again = ui.button("Test my microphone and headphones").clicked(),
+            Some(Err(e)) => {
+                card(ui, PEACH, |ui| {
+                    ui.add(Label::new(&*e).wrap());
+                    ui.horizontal(|ui| {
+                        again = ui.button("Try again").clicked();
+                        close = ui.button("Close").clicked();
+                    });
+                });
+            }
+            Some(Ok(c)) => {
+                c.advance();
+                let done = c.step == Step::Done;
+                card(ui, if done && (!c.heard || c.too_late().is_some()) { PEACH } else { TINT }, |ui| {
+                    ui.add(Label::new(RichText::new(c.say()).size(17.0)).wrap());
+                    if !done {
+                        meter(ui, c.level(), ui.available_width());
+                        ui.ctx().request_repaint_after(Duration::from_millis(40));
+                    }
+                    if matches!(c.step, Step::Playing | Step::Done) {
+                        ui.add(Label::new(soft(format!("Played through {}.", c.output))).wrap());
+                    }
+                    if let Some(late) = c.too_late() {
+                        ui.add(Label::new(RichText::new(late).color(HOT)).wrap());
+                    }
+                    if c.speakers && done {
+                        ui.add(Label::new(soft("Plug in headphones before you play with others, or they will hear themselves.")).wrap());
+                    }
+                    ui.horizontal(|ui| {
+                        if done {
+                            again = ui.button("Test again").clicked();
+                            if !c.heard
+                                && let Some((opener, page)) = MIC_PERMISSION
+                                && ui.button("Allow the microphone").clicked()
+                            {
+                                let _ = std::process::Command::new(opener).arg(page).spawn();
+                            }
+                        }
+                        close = ui.button(if done { "Close" } else { "Stop" }).clicked();
+                    });
+                });
+            }
+        }
+        if again {
+            self.check = None;
+            self.check = Some(SoundCheck::start(&self.set.input, &self.set.output, self.set.frames, self.set.channel));
+        } else if close {
+            self.check = None;
+        }
     }
 
     fn offer(&mut self, ui: &mut Ui, i: Invite) {
@@ -709,15 +691,22 @@ impl App {
                     push = true;
                 }
                 ui.add_space(16.0);
-                let met = self.controls.metronome.load(Relaxed);
-                if toggle(ui, met, "Metronome", false).on_hover_text("Everyone hears it, in time with your playing").clicked() {
-                    self.controls.metronome.store(!met, Relaxed);
-                }
-                if ui.add(DragValue::new(&mut self.set.bpm).range(30.0..=300.0).max_decimals(0).suffix(" bpm")).changed() {
-                    self.controls.bpm.set(self.set.bpm);
-                }
-                if ui.add(DragValue::new(&mut self.set.beats).range(1..=12).suffix(" beats")).changed() {
-                    self.controls.beats.store(self.set.beats, Relaxed);
+                let on = shared.beat_on();
+                ui.add_enabled_ui(on || shared.next_keeper().is_some(), |ui| {
+                    if toggle(ui, on, "Metronome", false)
+                        .on_hover_text("Everyone hears it, and anyone can start, stop or change it")
+                        .on_disabled_hover_text("Needs someone in the room with a microphone")
+                        .clicked()
+                    {
+                        shared.start_beat(!on);
+                    }
+                });
+                let Beat { mut bpm, mut beats, .. } = *shared.beat.lock().unwrap();
+                let tempo = ui.add(DragValue::new(&mut bpm).range(Beat::BPM).max_decimals(0).suffix(" bpm")).on_hover_text("Tempo, for everyone in the room");
+                let bar = ui.add(DragValue::new(&mut beats).range(Beat::BEATS).suffix(" beats")).on_hover_text("Beats in a bar, for everyone in the room");
+                if tempo.changed() || bar.changed() {
+                    (self.set.bpm, self.set.beats) = (bpm, beats);
+                    shared.tune_beat(bpm, beats);
                 }
             });
         });
@@ -935,7 +924,8 @@ impl App {
             close = ui.button("Done").clicked();
         });
         self.push_controls();
-        if reopen && self.live.is_some() {
+        if reopen {
+            self.check = None;
             self.open_audio();
         }
         if close || r.should_close() {
@@ -958,34 +948,6 @@ const MIC_PERMISSION: Option<(&str, &str)> = if cfg!(target_os = "macos") {
 const MIC_QUIET: &str =
     "No sound from your microphone yet. Say something. If the bar below stays empty, pick another one under Sound, or check that RustySonus may use the microphone.";
 
-/// What the autopilot is doing now, in a few words each.
-fn adjusted(pilot: &Pilot, peers: &[Arc<Peer>], hand: ByHand, gain: f32, frames: u32) -> Vec<String> {
-    let plan = pilot.plan.lock().unwrap();
-    let mut v = vec![];
-    if !hand.delay {
-        let names = |want: fn(f32) -> bool| {
-            let n: Vec<String> = peers.iter().filter(|p| plan.friends.get(&p.id).is_some_and(|t| want(t.smoothness))).map(|p| p.name.lock().unwrap().clone()).collect();
-            (!n.is_empty()).then(|| n.join(" and "))
-        };
-        v.extend(names(|s| s < 0.68).map(|n| format!("shortest delay with {n}")));
-        v.extend(names(|s| s > 0.85).map(|n| format!("clean sound first with {n}")));
-    }
-    if !hand.level && !(0.7..=1.4).contains(&gain) {
-        v.push(if gain > 1.0 { "your microphone turned up" } else { "your microphone turned down" }.into());
-    }
-    if !hand.noise {
-        if plan.echo {
-            v.push("speaker echo held back".into());
-        } else if plan.noise {
-            v.push("room noise turned down".into());
-        }
-    }
-    if !hand.buffer && frames > 128 {
-        v.push("more time for your busy computer".into());
-    }
-    v
-}
-
 fn notices(l: &Live, shared: &Shared) -> Vec<String> {
     let mut v = vec![];
     match &l.audio {
@@ -1003,8 +965,14 @@ fn notices(l: &Live, shared: &Shared) -> Vec<String> {
                 }
                 Input::Ready(d, _) => Some(d),
             };
-            for d in mic.into_iter().chain([&a.output]).filter(|d| d.bluetooth) {
-                v.push(format!("{} is Bluetooth, which usually adds well over 100 ms. Fine for talking. To play in time, use wired headphones.", d.name));
+            let late = shared.output_ms.get();
+            if late > LATE {
+                v.push(format!("{} plays everything {late:.0} ms late, too much to play in time together. Use wired headphones.", a.output.name));
+            } else if a.output.bluetooth {
+                v.push(format!("{} is Bluetooth, which usually adds well over 100 ms. To play in time, use wired headphones.", a.output.name));
+            }
+            if let Some(d) = mic.filter(|d| d.bluetooth) {
+                v.push(format!("{} is a Bluetooth microphone, so friends hear you late. Pick another one under Sound.", d.name));
             }
         }
     }
@@ -1077,24 +1045,6 @@ fn alone(ui: &mut Ui, live: &mut Live, secret: &mut Option<[u8; 10]>) {
             }
         }
     });
-}
-
-/// One plain sentence on how a connection is doing, and whether it is trouble.
-fn health(p: &Peer) -> (String, bool) {
-    let (loss, gone, buf) = (p.loss.get() * 100.0, p.concealed.get() * 100.0, p.buffer.get());
-    if gone > 2.0 && loss > 8.0 {
-        (format!("Breaking up: the network loses {loss:.0}% of packets"), true)
-    } else if gone > 2.0 {
-        ("Breaking up: the connection pauses".into(), true)
-    } else if loss > 0.5 {
-        (format!("{loss:.1}% of packets lost, {}", if gone < 0.3 { "all repaired" } else { "mostly repaired" }), false)
-    } else if buf > 40.0 {
-        (format!("Unsteady connection, holding {buf:.0} ms to keep it smooth"), false)
-    } else if p.rtt.get() > 60.0 {
-        ("Steady, but far away".into(), false)
-    } else {
-        ("Steady".into(), false)
-    }
 }
 
 fn strip(ui: &mut Ui, p: &Peer, shared: &Shared, hosting: bool) {

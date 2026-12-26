@@ -64,6 +64,8 @@ pub struct Peer {
     pub their_loss: AtomicF32,
     pub their_concealed: AtomicF32,
     pub their_input_ms: AtomicF32,
+    /// Their version shares the metronome.
+    pub shares_beat: AtomicBool,
 }
 
 impl Peer {
@@ -76,7 +78,7 @@ impl Peer {
             rtt: AtomicF32::default(),
             volume: AtomicF32::new(1.0),
             volume_by_hand: false.into(),
-            smoothness: AtomicF32::new(0.7),
+            smoothness: AtomicF32::new(0.5),
             pan: AtomicF32::default(),
             muted: false.into(),
             solo: false.into(),
@@ -92,7 +94,39 @@ impl Peer {
             their_loss: AtomicF32::default(),
             their_concealed: AtomicF32::default(),
             their_input_ms: AtomicF32::default(),
+            shares_beat: false.into(),
         }
+    }
+}
+
+/// The room's one metronome. Everyone holds a copy, anyone may change it, and the newest change wins.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Beat {
+    pub turn: u32,
+    /// Who made the latest change. Settles two changes made at the same moment.
+    pub by: u64,
+    /// Whose sound carries the click, so that it stays in time with their playing. 0 while stopped.
+    pub keeper: u64,
+    pub bpm: f32,
+    pub beats: u32,
+}
+
+impl Default for Beat {
+    fn default() -> Self {
+        Self { turn: 0, by: 0, keeper: 0, bpm: 100.0, beats: 4 }
+    }
+}
+
+impl Beat {
+    pub const BPM: std::ops::RangeInclusive<f32> = 30.0..=300.0;
+    pub const BEATS: std::ops::RangeInclusive<u32> = 1..=12;
+
+    pub fn new(bpm: f32, beats: u32) -> Self {
+        Self { bpm: bpm.clamp(*Self::BPM.start(), *Self::BPM.end()), beats: beats.clamp(*Self::BEATS.start(), *Self::BEATS.end()), ..Self::default() }
+    }
+
+    pub fn newer_than(&self, o: &Self) -> bool {
+        (self.turn, self.by) > (o.turn, o.by)
     }
 }
 
@@ -106,11 +140,13 @@ pub struct Shared {
     pub me: u64,
     pub peers: RwLock<Vec<Arc<Peer>>>,
     pub chat: Mutex<Vec<ChatLine>>,
+    pub beat: Mutex<Beat>,
     pub server_ok: AtomicBool,
     pub stereo: AtomicBool,
     pub kbps: AtomicU32,
     /// Bitrate in use now; lower than `kbps` while someone's link is struggling.
     pub kbps_now: AtomicU32,
+    /// 0 while no microphone is open.
     pub input_ms: AtomicF32,
     pub output_ms: AtomicF32,
     pub master: AtomicF32,
@@ -124,6 +160,7 @@ impl Shared {
             me,
             peers: RwLock::default(),
             chat: Mutex::default(),
+            beat: Mutex::default(),
             server_ok: false.into(),
             stereo: false.into(),
             kbps: 96.into(),
@@ -134,6 +171,45 @@ impl Shared {
             out_level: AtomicF32::default(),
             sent_bytes: 0.into(),
         }
+    }
+
+    /// Whether this person's sound can carry the click.
+    fn can_keep(&self, id: u64) -> bool {
+        if id == self.me {
+            return self.input_ms.get() > 0.0;
+        }
+        self.peers.read().unwrap().iter().any(|p| p.id == id && p.connected.load(Relaxed) && p.shares_beat.load(Relaxed) && p.their_input_ms.get() > 0.0)
+    }
+
+    /// Who would carry the click if it started now: us, or a friend when we only listen.
+    pub fn next_keeper(&self) -> Option<u64> {
+        let friends: Vec<u64> = self.peers.read().unwrap().iter().map(|p| p.id).collect();
+        std::iter::once(self.me).chain(friends).find(|id| self.can_keep(*id))
+    }
+
+    /// The metronome stops by itself when the person carrying it leaves or loses their microphone.
+    pub fn beat_on(&self) -> bool {
+        let keeper = self.beat.lock().unwrap().keeper;
+        keeper != 0 && self.can_keep(keeper)
+    }
+
+    pub fn start_beat(&self, on: bool) {
+        let keeper = if on { self.next_keeper() } else { Some(0) };
+        if let Some(k) = keeper {
+            // A long step, so that it wins over someone dragging the tempo at the same moment.
+            self.change_beat(1000, |b| b.keeper = k);
+        }
+    }
+
+    pub fn tune_beat(&self, bpm: f32, beats: u32) {
+        let new = Beat::new(bpm, beats);
+        self.change_beat(1, |b| (b.bpm, b.beats) = (new.bpm, new.beats));
+    }
+
+    fn change_beat(&self, turns: u32, f: impl FnOnce(&mut Beat)) {
+        let mut b = self.beat.lock().unwrap();
+        f(&mut b);
+        (b.turn, b.by) = (b.turn.saturating_add(turns), self.me);
     }
 
     /// Estimated time from their microphone to our ears, in ms.

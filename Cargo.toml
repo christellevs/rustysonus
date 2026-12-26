@@ -1,14 +1,19 @@
 [package]
 name = "rustysonus"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Low-latency peer-to-peer audio that survives bad WiFi"
 default-run = "rustysonus"
 
+[workspace]
+members = ["phones/core"]
+
 [features]
 default = ["app"]
-app = ["sound", "dep:cpal", "dep:eframe", "dep:igd-next"]
+app = ["devices", "dep:eframe", "dep:igd-next"]
+# Sound devices without a window, for the phone apps.
+devices = ["sound", "dep:cpal"]
 # Everything but the window and sound devices. The server needs neither.
 sound = ["dep:hound", "dep:opus", "dep:rtrb"]
 
@@ -32,7 +37,8 @@ required-features = ["sound"]
 
 [dependencies]
 argon2 = "0.6.0"
-cpal = { version = "0.18.2", optional = true }
+# Without "realtime", Android would use its slow sound path.
+cpal = { version = "0.18.2", optional = true, features = ["realtime"] }
 eframe = { version = "0.38.1", optional = true }
 getrandom = "0.4.4"
 hound = { version = "3.5.1", optional = true }
@@ -43,6 +49,9 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 snow = "0.10.3"
 socket2 = "0.6.7"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [profile.release]
 debug = 1

@@ -23,5 +23,5 @@ for s in ${SCENARIOS:-ethernet good bad awful recovers}; do for n in $SEEDS; do
     ./target/release/bench prepare bench/out $s $n $SECS
 done; done
 for s in ${SCENARIOS:-ethernet good bad awful recovers}; do for n in $SEEDS; do
-    for e in ${ENGINES:-rusty-0 rusty-0.5 rusty-1 auto initauto 20 40 80}; do echo "$s $n $e"; done
+    for e in ${ENGINES:-rusty-0 rusty-0.35 rusty-1 auto initauto 20 40 80}; do echo "$s $n $e"; done
 done; done | xargs -P 6 -I{} env RUN_ONE="{}" sh bench/run.sh "$SECS" | sort

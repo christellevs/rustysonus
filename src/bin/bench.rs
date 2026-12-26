@@ -235,10 +235,12 @@ fn main() {
             }
         }
         "ours" => {
-            let (dir, name, seed, smooth) = (arg(2), arg(3), arg(4).parse().unwrap(), arg(5).parse().unwrap());
+            let (dir, name, seed) = (arg(2), arg(3), arg(4).parse().unwrap());
+            // "0.5" or "0.5@64", where 64 is the sound card's buffer.
+            let (smooth, block) = arg(5).split_once('@').unwrap_or((arg(5), "128"));
             let input = read_f32(&format!("{dir}/in.f32"));
-            let out = ours(&input, &channel(name, seed, input.len() / 48), seed, smooth, 128);
-            report(&format!("{name}\t{seed}\trusty-{smooth}"), &input, &out);
+            let out = ours(&input, &channel(name, seed, input.len() / 48), seed, smooth.parse().unwrap(), block.parse().unwrap());
+            report(&format!("{name}\t{seed}\trusty-{}", arg(5)), &input, &out);
         }
         "score" => report(arg(4), &read_f32(arg(2)), &read_f32(arg(3))),
         _ => panic!("usage: bench prepare|ours|score"),
